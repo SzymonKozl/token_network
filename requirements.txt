@@ -1,1 +1,6 @@
 modal
+huggingface-hub
+datasets
+ipywidgets
+transformers
+torch

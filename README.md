@@ -17,6 +17,17 @@ Requires Modal secret `huggingface-secret` (with `HF_TOKEN`, write access) and u
 ```bash
 uv run attention_topk.py --repo user/my-dataset --file a.txt --top-k 5 --top-p 0.5 --layers 24-47
 ```
+#### Expert pruning
+`--experts-to-prune k` turns off the k least important experts in every MoE layer. Importance comes from router
+statistics of the unpruned model on a C4 subsample (`--importance prob|freq|weight`, `--calib-samples`,
+`--calib-seq-len`, `--seed`). It is computed on the first pruned run and cached in `--importance-file`
+(default `expert_importance.json`); later runs reuse it, so pruned sets are nested across k.
+#### Perplexity of pruned models
+```bash
+uv run perplexity.py --experts-kept 16,32,48,64,80,96,112,128 --n-samples 256
+```
+Held-out C4 (same shuffled stream as calibration, starting after the calibration documents), same expert ranking as
+the attention runs. Results go to `data_analysis/results/perplexity_c4.csv`.
 ### Output dataset format
 - config `tokens`, one row: `text, input_ids, tokens, offsets` (char offsets into
   `text`)
