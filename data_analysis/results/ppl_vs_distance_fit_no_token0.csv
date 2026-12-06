@@ -1,2 +1,2 @@
-"variant","intercept","slope","r_squared","n","alpha"
-"no_token0",-3.81732027698858,4.91949102412417,0.670079841524851,8,0.01
+"metric","variant","intercept","slope","r_squared","n","alpha"
+"mean_distance","no_token0",-3.81732027698858,4.91949102412417,0.670079841524851,8,0.01

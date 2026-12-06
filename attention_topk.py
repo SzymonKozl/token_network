@@ -1,6 +1,7 @@
 """
 For every token of the input text file, find the most important previous tokens it attends to in Qwen3-30B-A3B
-(official FP8 checkpoint by default: block-wise FP8 weights in the linear layers, attention itself in fp32 here).
+(official FP8 checkpoint by default: block-wise FP8 weights in the linear layers, attention itself in fp32 here) or in
+Gemma 4 (e.g. --model google/gemma-4-26B-A4B, bf16) or ERNIE 4.5 (e.g. --model baidu/ERNIE-4.5-21B-A3B-PT, bf16).
 
     score[i, j] = mean over selected layers ( mean over all heads ( softmax-prob[layer, head, i, j] ) ),  j < i
     norm_score[i, j] = score[i, j] / sum over j' < i of score[i, j']   (row renormalized over previous tokens)
@@ -12,7 +13,13 @@ Inference runs on Modal; results are pushed to a public HF dataset with configs:
     tokens: currently only one row, list of tokens and list of strings corresponding to them
 plus run_config.json with the parameters used.
 
-Expert pruning (--experts-to-prune k): the unpruned model is run on a C4 calibration subsample and router statistics
+Gemma 4 mixes sliding window (local, 1024 tokens) and full attention (global) layers, 5:1. A local layer gives 0
+attention to tokens further back than its window, so averaging over both kinds favours nearby tokens. When the selected
+layers contain both kinds, two more configs with the same columns are saved: attention_local (local layers only) and
+attention_global (global layers only); `attention` still averages over all selected layers. Gemma's tokenizer
+prepends <bos>, which becomes token 0.
+
+Expert pruning (--experts-to-prune k, Qwen3-MoE only): the unpruned model is run on a C4 calibration subsample and router statistics
 are collected per MoE layer (--importance: mean router probability by default). In every MoE layer the k least
 important experts are excluded from routing. The importance is cached locally (--importance-file) and reused, so runs
 with different k share one ranking and the pruned sets are nested.
@@ -36,7 +43,8 @@ import modal
 
 
 MODEL_NAME = "Qwen/Qwen3-30B-A3B-FP8"
-NATIVE_CONTEXT = 32768
+# native context where config.max_position_embeddings is larger (Qwen3: 32k native, config allows 40,960)
+NATIVE_CONTEXT = {"qwen3_moe": 32768}
 ATTN_IMPL = "attn_probe"
 HF_CACHE_VOL_NAME = "hf-cache"
 HF_CACHE_VOL_PATH = "/hf_cache"
@@ -218,22 +226,51 @@ def rank_experts(scores: Dict[int, List[float]]) -> Dict[int, List[int]]:
 
 
 class AttentionRecorder:
-    """Accumulates the sum over recorded layers of the head-averaged attention matrix [T, T] (fp32)."""
+    """
+    Sums over recorded layers of head-averaged attention probabilities (fp32), per layer group:
+        global (full attention):        dense [T, T], acc[i, j]
+        local (sliding window of W):    band  [T, W], acc[i, d] = prob of key j = i - d
+    """
 
     def __init__(self, layers: List[int], mem_budget_gb: float):
         self.layers = set(layers)
         self.mem_budget_bytes = mem_budget_gb * 2**30
-        self.acc = None
-        self.seen_layers: Set[int] = set()
+        self.acc: Dict[str, Any] = {}
+        self.seen: Dict[str, Set[int]] = {"local": set(), "global": set()}
+
+    @property
+    def seen_layers(self) -> Set[int]:
+        return self.seen["local"] | self.seen["global"]
+
+    def rows(self, groups: List[str], seq_len: int):
+        """Row accessor of the attention averaged over all recorded layers of `groups`: (start, end) -> [R, T]."""
+        n = sum(len(self.seen[g]) for g in groups)
+
+        def fn(start: int, end: int):
+            parts = [self.acc[g][start:end] if g == "global" else band_to_dense(self.acc[g][start:end], start, seq_len)
+                     for g in groups]
+            return sum(parts) / n
+        return fn
 
 
 RECORDER: Optional[AttentionRecorder] = None
 
 
-def probe_attention_forward(module, query, key, value, attention_mask, scaling, dropout=0.0, **kwargs):
+def band_to_dense(band, start: int, seq_len: int):
+    """Band rows of queries start..start+R-1 ([R, W], column d <-> key i - d) -> dense [R, seq_len]."""
+    import torch
+
+    q_pos = torch.arange(start, start + band.shape[0], device=band.device)[:, None]
+    j = q_pos - torch.arange(band.shape[1], device=band.device)[None, :]
+    dense = torch.zeros(band.shape[0], seq_len, dtype=band.dtype, device=band.device)
+    return dense.scatter_add_(1, j.clamp(min=0), band * (j >= 0))
+
+
+def probe_attention_forward(module, query, key, value, attention_mask, scaling=None, dropout=0.0, **kwargs):
     """
     Drop-in replacement of HF eager causal attention, computed in fp32 and chunked over queries. Ignores
-    `attention_mask` (single unpadded sequence, no KV cache) and builds the causal mask itself.
+    `attention_mask` (single unpadded sequence, no KV cache) and builds the mask itself: causal, plus the sliding
+    window when the layer has one (query i sees keys i - W < j <= i, as in transformers' sliding window mask).
 
     query: [1, H, T, D]; key, value: [1, Hkv, T, D]. Returns (attn_output [1, T, H, D], None).
     """
@@ -244,16 +281,21 @@ def probe_attention_forward(module, query, key, value, attention_mask, scaling, 
     seq_len = key.shape[2]
     assert bsz == 1, "probe attention supports a single sequence"
     assert query.shape[2] == seq_len, "probe attention expects a full forward pass without KV cache"
-    assert getattr(module, "sliding_window", None) is None, "sliding window attention is not supported"
+    assert getattr(module, "is_causal", True), "probe attention supports causal attention only"
+    assert kwargs.get("softcap") is None, "attention logit softcapping is not supported"
+    if scaling is None:
+        scaling = head_dim ** -0.5
+    window = getattr(module, "sliding_window", None)
+    group = "global" if window is None else "local"
     n_kv = key.shape[1]
     groups = n_heads // n_kv
     dev = query.device
     record = rec is not None and module.layer_idx in rec.layers
     if record:
-        if rec.acc is None:
-            rec.acc = torch.zeros(seq_len, seq_len, dtype=torch.float32, device=dev)
-        assert module.layer_idx not in rec.seen_layers
-        rec.seen_layers.add(module.layer_idx)
+        if group not in rec.acc:
+            rec.acc[group] = torch.zeros(seq_len, seq_len if window is None else window, dtype=torch.float32, device=dev)
+        assert module.layer_idx not in rec.seen[group]
+        rec.seen[group].add(module.layer_idx)
 
     # head h uses kv head h // groups (same as HF repeat_kv)
     q = query[0].float().view(n_kv, groups, seq_len, head_dim)
@@ -261,22 +303,36 @@ def probe_attention_forward(module, query, key, value, attention_mask, scaling, 
     v = value[0].float().unsqueeze(1)  # [Hkv, 1, T, D]
     out = torch.empty(n_kv, groups, seq_len, head_dim, dtype=torch.float32, device=dev)
 
-    # we do chunking sice calculating everything at once may be infeasible
+    # we do chunking since calculating everything at once may be infeasible; ~3 live fp32 [H, chunk, keys] tensors
     budget = rec.mem_budget_bytes if rec is not None else 4 * 2**30
-    chunk = max(1, min(seq_len, int(budget // (3 * 4 * n_heads * seq_len))))
+    max_keys = seq_len if window is None else min(seq_len, window + 1024)
+    chunk = max(1, min(seq_len, int(budget // (3 * 4 * n_heads * max_keys))))
+    if window is not None:
+        chunk = min(chunk, 1024)
 
     for start in range(0, seq_len, chunk):
         end = min(seq_len, start + chunk)
+        # keys before lo are outside the window of every query in the chunk
+        lo = 0 if window is None else max(0, start - window + 1)
         q_pos = torch.arange(start, end, device=dev)[:, None]
-        k_pos = torch.arange(end, device=dev)[None, :]
-        logits = torch.matmul(q[:, :, start:end], k[:, :, :end].transpose(-1, -2)) * scaling
-        # causal mask: query i sees keys j <= i
-        logits.masked_fill_(k_pos > q_pos, float("-inf"))
+        k_pos = torch.arange(lo, end, device=dev)[None, :]
+        # causal mask: query i sees keys j <= i (and j > i - window for sliding window layers)
+        masked = k_pos > q_pos
+        if window is not None:
+            masked |= k_pos <= q_pos - window
+        logits = torch.matmul(q[:, :, start:end], k[:, :, lo:end].transpose(-1, -2)) * scaling
+        logits.masked_fill_(masked, float("-inf"))
         probs = torch.softmax(logits, dim=-1)
         del logits
-        out[:, :, start:end] = torch.matmul(probs, v[:, :, :end])
+        out[:, :, start:end] = torch.matmul(probs, v[:, :, lo:end])
         if record:
-            rec.acc[start:end, :end] += probs.mean(dim=(0, 1))
+            head_mean = probs.mean(dim=(0, 1))  # [chunk, end - lo]
+            if window is None:
+                rec.acc[group][start:end, :end] += head_mean
+            else:
+                # band column d <-> key j = i - d; j >= lo whenever j >= 0
+                j = q_pos - torch.arange(window, device=dev)[None, :]
+                rec.acc[group][start:end] += head_mean.gather(1, (j - lo).clamp(min=0)) * (j >= 0)
         del probs
 
     attn_output = out.view(1, n_heads, seq_len, head_dim).transpose(1, 2).contiguous().to(query.dtype)
@@ -288,30 +344,30 @@ def _register_attention():
     from transformers.masking_utils import AttentionMaskInterface
 
     AttentionInterface.register(ATTN_IMPL, probe_attention_forward)
-    # causal mask is built inside probe_attention_forward
+    # causal (and sliding window) mask is built inside probe_attention_forward
     AttentionMaskInterface.register(ATTN_IMPL, lambda *args, **kwargs: None)
 
 
-def select_tokens(avg, top_k: int, top_p: float, row_chunk: int = 512) -> List[Dict[str, Any]]:
+def select_tokens(rows_fn, seq_len: int, top_k: int, top_p: float, row_chunk: int = 512) -> List[Dict[str, Any]]:
     """
-    avg: [T, T] layer- and head-averaged attention probabilities (lower triangular).
+    rows_fn(start, end) -> [R, T] rows of the layer- and head-averaged attention probabilities (lower triangular).
     Per row i: top-K previous tokens  ∪  top-P nucleus under norm_scores. Results sorted by score, descending.
     """
     import torch
 
-    seq_len = avg.shape[0]
     res = []
     for start in range(0, seq_len, row_chunk):
         end = min(seq_len, start + row_chunk)
-        q_pos = torch.arange(start, end, device=avg.device)[:, None]
-        k_pos = torch.arange(seq_len, device=avg.device)[None, :]
+        rows = rows_fn(start, end) # shape=(row_chunk, seq_len)
+        q_pos = torch.arange(start, end, device=rows.device)[:, None]
+        k_pos = torch.arange(seq_len, device=rows.device)[None, :]
         valid = k_pos < q_pos # shape=(row_chunk, seq_len)
-        scores = torch.where(valid, avg[start:end], torch.zeros_like(avg[start:end])) # shape=(row_chunk, seq_len)
+        scores = torch.where(valid, rows, torch.zeros_like(rows)) # shape=(row_chunk, seq_len)
         cand_mass = scores.sum(dim=-1, keepdim=True) # shape=(row_chunk, 1)
         norm = scores / cand_mass.clamp(min=1e-30) # shape=(row_chunk, seq_len)
         vals, idx = torch.where(valid, norm, torch.full_like(norm, -1.0)).sort(dim=-1, descending=True) # shape=(row_chunk, seq_len)
         is_valid = vals >= 0 # shape=(row_chunk, seq_len)
-        rank = torch.arange(seq_len, device=avg.device)[None, :] # shape=(1, seq_len)
+        rank = torch.arange(seq_len, device=rows.device)[None, :] # shape=(1, seq_len)
         mass_before = torch.cumsum(vals.clamp(min=0), dim=-1) - vals.clamp(min=0) # shape=(row_chunk, seq_len)
         selected = is_valid & ((rank < top_k) | (mass_before < top_p)) # shape=(row_chunk, seq_len)
         counts = selected.sum(dim=-1).tolist() # shape=(row_chunk,)
@@ -343,8 +399,33 @@ def _load_model(model_name: str, attn_impl: str):
     return model, tokenizer
 
 
+def _text_config(model):
+    """Config of the text decoder (the sub-config for multimodal checkpoints such as Gemma 4)."""
+    return model.config.get_text_config()
+
+
+def _decoder(model):
+    """
+    The text decoder (module with .layers). Called directly, it skips the [T, vocab] logits and, for multimodal
+    checkpoints such as Gemma 4 (Gemma4ForConditionalGeneration), the vision/audio towers.
+    """
+    base = model.model
+    return getattr(base, "language_model", base)
+
+
+def _layer_groups(model, layers: List[int]) -> Dict[str, List[int]]:
+    """Selected layers split into local (sliding window) and global (full attention) layers."""
+    cfg = _text_config(model)
+    types = getattr(cfg, "layer_types", None) or ["full_attention"] * cfg.num_hidden_layers
+    return {
+        "local": [l for l in layers if types[l] == "sliding_attention"],
+        "global": [l for l in layers if types[l] != "sliding_attention"],
+    }
+
+
 def _tokenize(tokenizer, text: str) -> Dict[str, Any]:
-    enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    # tokenizer's default special tokens: nothing for Qwen3, <bos> (offsets (0, 0)) for Gemma, which needs it
+    enc = tokenizer(text, add_special_tokens=True, return_offsets_mapping=True)
     ids = enc["input_ids"]
     return {
         "input_ids": ids,
@@ -353,20 +434,22 @@ def _tokenize(tokenizer, text: str) -> Dict[str, Any]:
     }
 
 
-def _attention_matrix(model, input_ids: List[int], layers: List[int], mem_budget_gb: float):
+def _record_attention(model, input_ids: List[int], layers: List[int], mem_budget_gb: float) -> AttentionRecorder:
     import torch
 
     global RECORDER
     RECORDER = AttentionRecorder(layers, mem_budget_gb)
     ids = torch.tensor([input_ids], device="cuda")
-    # base model only: skips the [T, vocab] logits
-    model.model(input_ids=ids, use_cache=False)
+    _decoder(model)(input_ids=ids, use_cache=False)
     rec, RECORDER = RECORDER, None
-    assert sorted(list(rec.seen_layers)) == sorted(layers), (rec.seen_layers, layers)
-    return rec.acc.div_(len(layers))
+    assert sorted(rec.seen_layers) == sorted(layers), (rec.seen_layers, layers)
+    groups = _layer_groups(model, layers)
+    assert all(sorted(rec.seen[g]) == groups[g] for g in groups), (rec.seen, groups)
+    return rec
 
 
-# FP8 weights are ~31 GB (bf16: ~61 GB); the rest of the 80 GB H100 goes to the [T, T] attention accumulator
+# Qwen3-30B-A3B FP8 weights are ~31 GB (bf16: ~61 GB), Gemma 4 26B-A4B bf16 ~52 GB; the rest of the 80 GB H100
+# goes to the [T, T] attention accumulator
 @app.function(
     gpu="H100",
     timeout=3600,
@@ -396,14 +479,22 @@ def run_remote(
     _register_attention()
     model, tokenizer = _load_model(model_name, ATTN_IMPL)
     pruning_handles, pruned_experts, computed_importance = None, {}, None
+    if k_to_prune > 0 and not isinstance(model, Qwen3MoePreTrainedModel):
+        raise ValueError(f"expert pruning is implemented for Qwen3-MoE only, not {type(model).__name__}")
     if k_to_prune > 0:
         if importance is None:
             importance = computed_importance = compute_expert_importance(model, tokenizer, calib)
         ranking = rank_experts(importance[importance_metric])
         pruning_handles, pruned_experts = add_pruning_hooks(model, ranking, k_to_prune)
-    n_layers = model.config.num_hidden_layers
+    text_cfg = _text_config(model)
+    n_layers = text_cfg.num_hidden_layers
     layers = list(range(n_layers)) if layers is None else layers
     assert all(0 <= l < n_layers for l in layers), f"layers must be in [0, {n_layers})"
+    layer_groups = _layer_groups(model, layers)
+    # attention: all selected layers; with both local and global layers selected also each group on its own
+    configs = {"attention": [g for g in ("local", "global") if layer_groups[g]]}
+    if all(layer_groups.values()):
+        configs |= {"attention_local": ["local"], "attention_global": ["global"]}
 
     tok = _tokenize(tokenizer, text)
     if max_tokens is not None and len(tok["input_ids"]) > max_tokens:
@@ -411,27 +502,37 @@ def run_remote(
         tok = {k: v[:max_tokens] for k, v in tok.items()}
     n = len(tok["input_ids"])
     assert n > 0, "empty input"
-    if n > NATIVE_CONTEXT:
-        print(f"warning: {n} tokens exceeds the native context of {NATIVE_CONTEXT}")
+    native = NATIVE_CONTEXT.get(text_cfg.model_type, text_cfg.max_position_embeddings)
+    if n > native:
+        print(f"warning: {n} tokens exceeds the native context of {native}")
 
     t0 = time.time()
-    avg = _attention_matrix(model, tok["input_ids"], layers, mem_budget_gb)
-    selected = select_tokens(avg, top_k, top_p)
-    print(f"{n} tokens, {time.time() - t0:.1f}s, peak GPU memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GB, "
-          f"{sum(len(s['attended_idx']) for s in selected) / n:.2f} attended tokens / token")
-    del avg
+    rec = _record_attention(model, tok["input_ids"], layers, mem_budget_gb)
+    print(f"{n} tokens, forward {time.time() - t0:.1f}s, "
+          f"peak GPU memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GB")
 
-    token_rows = [{"text": text, **tok}]
-    attn_rows = [
-        {"token_idx": i, "token_id": tok["input_ids"][i], **sel}
-        for i, sel in enumerate(selected)
-    ]
+    datasets.Dataset.from_list([{"text": text, **tok}]).push_to_hub(repo, config_name="tokens", private=False)
+    for config_name, groups in configs.items():
+        selected = select_tokens(rec.rows(groups, n), n, top_k, top_p)
+        print(f"{config_name}: {sum(len(s['attended_idx']) for s in selected) / n:.2f} attended tokens / token")
+        attn_rows = [{"token_idx": i, "token_id": tok["input_ids"][i], **sel} for i, sel in enumerate(selected)]
+        del selected
+        # pushed one by one: the rows of a long document with a large top-k take several GB of RAM
+        datasets.Dataset.from_list(attn_rows).push_to_hub(repo, config_name=config_name, private=False)
+        del attn_rows
+    del rec
+
     run_cfg = {
         "model": model_name,
         "top_k": top_k,
         "top_p": top_p,
         "layers": layers,
+        "layer_groups": layer_groups,
+        "sliding_window": text_cfg.sliding_window if layer_groups["local"] else None,
+        # {config name: layers averaged in it}
+        "configs": {name: sorted(l for g in groups for l in layer_groups[g]) for name, groups in configs.items()},
         "max_tokens": max_tokens,
+        "special_tokens": "tokenizer default: none for Qwen3, <bos> prepended (token 0, offsets [0, 0]) for Gemma",
         "aggregation": "mean over heads, then mean over layers",
         "norm_scores": "score / sum of scores of previous tokens",
         "selection": "top-K previous tokens ∪ top-P nucleus under norm_scores",
@@ -447,15 +548,13 @@ def run_remote(
         # {layer index: expert indices excluded from routing}; json keys become strings
         "pruned_experts": pruned_experts,
     }
-    datasets.Dataset.from_list(token_rows).push_to_hub(repo, config_name="tokens", private=False)
-    datasets.Dataset.from_list(attn_rows).push_to_hub(repo, config_name="attention", private=False)
     HfApi().upload_file(
         path_or_fileobj=json.dumps(run_cfg, indent=2).encode(),
         path_in_repo="run_config.json",
         repo_id=repo,
         repo_type="dataset",
     )
-    return {"n_tokens": n, "layers": layers, "importance": computed_importance}
+    return {"n_tokens": n, "layers": layers, "configs": list(configs), "importance": computed_importance}
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -514,15 +613,17 @@ def main(args: Namespace):
         # reused by later runs, so every pruning level uses the same ranking
         importance_path.write_text(json.dumps({"calibration": calib, "importance": res["importance"]}, indent=2))
         print(f"saved expert importance to {importance_path}")
-    print(f"pushed {res['n_tokens']} token rows (layers {res['layers']}) to https://huggingface.co/datasets/{args.repo}")
+    print(f"pushed {res['configs']} for {res['n_tokens']} tokens (layers {res['layers']}) "
+          f"to https://huggingface.co/datasets/{args.repo}")
 
 
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--file", required=True, help="path to the input text file")
     parser.add_argument("--repo", required=True, help="HF dataset repo to push to, e.g. user/name (public)")
-    parser.add_argument("--model", default=MODEL_NAME, help="HF model id (full causal attention, e.g. Qwen3 family; "
-                                                            "bf16 original: Qwen/Qwen3-30B-A3B)")
+    parser.add_argument("--model", default=MODEL_NAME, help="HF model id: Qwen3 family (bf16 original: "
+                                                            "Qwen/Qwen3-30B-A3B), Gemma 4 (e.g. google/gemma-4-26B-A4B) or "
+                                                            "ERNIE 4.5 (e.g. baidu/ERNIE-4.5-21B-A3B-PT)")
     parser.add_argument("--experts-to-prune", type=int, default=0,
                         help="how many of the least important experts to turn off in every MoE layer")
     parser.add_argument("--importance", default="prob", choices=sorted(IMPORTANCE_METRICS),
@@ -534,7 +635,9 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=2137, help="seed for the C4 calibration subsample")
     parser.add_argument("--top-k", type=int, default=5, help="top-K previous tokens per token (0 disables)")
     parser.add_argument("--top-p", type=float, default=0.5, help="top-P nucleus of previous tokens per token (0 disables)")
-    parser.add_argument("--layers", default="all", help="layers to average over: 'all' or e.g. '0,3,24-47'")
+    parser.add_argument("--layers", default="all", help="layers to average over: 'all' or e.g. '0,3,24-47'; for "
+                                                        "models with sliding window layers (Gemma 4) local and global "
+                                                        "layers are also saved separately")
     parser.add_argument("--max-tokens", type=int, default=None, help="truncate the document to this many tokens")
     parser.add_argument("--mem-budget-gb", type=float, default=4.0, help="GPU memory per attention chunk")
     with modal.enable_output():
