@@ -30,14 +30,8 @@ Requires Modal secret `huggingface-secret` (with `HF_TOKEN`, write access) and u
 uv run attention_topk.py --repo user/my-dataset --file a.txt --top-k 5 --top-p 0.5 --layers 24-47
 ```
 #### Expert pruning
-`--experts-to-prune k` turns off the k least important experts in every MoE layer. Importance comes from router
-statistics of the unpruned model on a C4 subsample (`--importance prob|freq|weight`, `--calib-samples`,
-`--calib-seq-len`, `--seed`). It is computed on the first pruned run and cached in `--importance-file`
-(default `expert_importance.json`); later runs reuse it, so pruned sets are nested across k. The cache is tied to
-the model, so give ERNIE its own file, e.g. `--importance-file expert_importance_ernie.json` (reusing a Qwen cache
-fails with an error). ERNIE selects experts by router probability plus a learned per-expert bias; the `prob` metric
-ignores that bias, while `freq` reflects the actual selection. A pruned expert is removed from both the softmax and the
-selection, as if it had been deleted from the router.
+We use expert pruning to provide dynamics needed for comparing different perplexity values. The other choice would be to use actual checkpoints from training process, but due to scarcity of datasets suiting us and high cost of producing checkpoint ourselves, we use pruning. Pruning is done by establishing the experts importance by sorting them by router scores gathered on C4 dataset and removing last k experts. The procedure was designed to reduce the chance that usefull expert will be removed in less aggresive pruning run while stay in more aggresive one, which could impact desired perplexity fall. For comparable prunings, i recommend using the same C4 sample / aggregated router scores.
+
 #### Perplexity of pruned models
 ```bash
 uv run perplexity.py --experts-kept 16,32,48,64,80,96,112,128 --n-samples 256
@@ -61,3 +55,23 @@ Test one, english plain text of Shakespeare "Midnight summer's dream" (credits t
 Q: How to use this in R?
 
 A: Ask chat gpt, provide him above link
+
+## model-centered analysis
+### data_analysis/compare_prunings.r
+requires hf datasets downloaded under `data/{ernie|qwen}`. Download command (for single graph):
+```bash
+hf download --repo-type dataset --local-dir data/{model}/rj_{experts_pruned} SzymonKozl/{dataset_path}
+```
+
+It requires also perplexities:
+```bash
+python perplexity.py <options>
+```
+It generates:
+* perplexity, clustering coefficient and mean distance plotted against number of experts pruned
+* perplexity against clustering coef and mean dist
+* for each number of removed experts:
+  * distribution of edge "lengths", defined as difference in tokens positions in a form of a histogram and as probability fitted with power law/exp function
+  * distribution of shortest distances
+Each in variant with or without attention sink removed.
+Whether we treat graph as directed or undirected can be controlled with `DIRECTED` variable inside script.
