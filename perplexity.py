@@ -1,5 +1,5 @@
 """
-Perplexity of Qwen3-30B-A3B with importance-pruned experts on held-out C4.
+Perplexity of Qwen3-30B-A3B (or ERNIE 4.5 via --model) with importance-pruned experts on held-out C4.
 
 Pruning is the same as in attention_topk.py: in every MoE layer the k least important experts (by router statistics on
 the C4 calibration set, cached in --importance-file) are excluded from routing. Evaluation chunks come from the same

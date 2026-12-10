@@ -6,11 +6,13 @@ Also supported: Gemma 4 (`--model google/gemma-4-26B-A4B`, MoE, 30 layers, bf16 
 take 48 GB, and a 32,768-token document peaked at 62 GB of the H100's 80 GB, so roughly 50k tokens is the limit there.
 Gemma 4 mixes local layers (sliding window: each token sees only the previous 1024 tokens) and global layers (full
 attention), 5:1 (global layers: 5, 11, 17, 23, 29). Gemma's tokenizer prepends `<bos>`, which becomes token 0 (offsets
-`[0, 0]`); it gets about 30% of the attention in global layers. Expert pruning is Qwen-only.
+`[0, 0]`); it gets about 30% of the attention in global layers. Expert pruning is not implemented for Gemma.
 
 Also supported: ERNIE 4.5 (`--model baidu/ERNIE-4.5-21B-A3B-PT`, MoE, 28 layers, bf16), with conventional attention:
 full causal attention in every layer, grouped-query (20 query / 4 key-value heads), RoPE, no sliding window or sinks.
 Weights take 41 GB; a 32,768-token document peaked at 49 GB. Its tokenizer adds no special tokens (like Qwen).
+Expert pruning works too: layers 1–27 are MoE (layer 0 is dense), each with 64 routed experts (6 per token) and 2
+shared experts that every token uses. Only routed experts are pruned (k ≤ 58); shared experts stay untouched.
 ## Aggregation
 We average the attention scores across attention heads, then across layers, to obtain single matrix. Other aggregation methods are also worth considering in the future (for example taking max value, or just focusing on a single layer.)
 
@@ -31,7 +33,11 @@ uv run attention_topk.py --repo user/my-dataset --file a.txt --top-k 5 --top-p 0
 `--experts-to-prune k` turns off the k least important experts in every MoE layer. Importance comes from router
 statistics of the unpruned model on a C4 subsample (`--importance prob|freq|weight`, `--calib-samples`,
 `--calib-seq-len`, `--seed`). It is computed on the first pruned run and cached in `--importance-file`
-(default `expert_importance.json`); later runs reuse it, so pruned sets are nested across k.
+(default `expert_importance.json`); later runs reuse it, so pruned sets are nested across k. The cache is tied to
+the model, so give ERNIE its own file, e.g. `--importance-file expert_importance_ernie.json` (reusing a Qwen cache
+fails with an error). ERNIE selects experts by router probability plus a learned per-expert bias; the `prob` metric
+ignores that bias, while `freq` reflects the actual selection. A pruned expert is removed from both the softmax and the
+selection, as if it had been deleted from the router.
 #### Perplexity of pruned models
 ```bash
 uv run perplexity.py --experts-kept 16,32,48,64,80,96,112,128 --n-samples 256

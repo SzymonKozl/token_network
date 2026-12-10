@@ -19,7 +19,7 @@ layers contain both kinds, two more configs with the same columns are saved: att
 attention_global (global layers only); `attention` still averages over all selected layers. Gemma's tokenizer
 prepends <bos>, which becomes token 0.
 
-Expert pruning (--experts-to-prune k, Qwen3-MoE only): the unpruned model is run on a C4 calibration subsample and router statistics
+Expert pruning (--experts-to-prune k, Qwen3-MoE and ERNIE 4.5; shared experts are never pruned): the unpruned model is run on a C4 calibration subsample and router statistics
 are collected per MoE layer (--importance: mean router probability by default). In every MoE layer the k least
 important experts are excluded from routing. The importance is cached locally (--importance-file) and reused, so runs
 with different k share one ranking and the pruned sets are nested.
@@ -39,6 +39,9 @@ from torch import nn
 import torch
 import torch.nn.functional as F
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoePreTrainedModel, Qwen3MoeSparseMoeBlock
+from transformers.models.ernie4_5_moe.modeling_ernie4_5_moe import (
+    Ernie4_5_MoePreTrainedModel, Ernie4_5_MoeSparseMoeBlock,
+)
 import modal
 
 
@@ -90,32 +93,72 @@ class TemporaryPruningHookQwen3Moe:
         return router_logits, router_scores, router_indices
 
 
-def _add_pruning_hooks_qwen3_moe(
-    model: Qwen3MoePreTrainedModel, ranking: Dict[int, List[int]], k: int
-) -> Tuple[list, Dict[int, List[int]]]:
+class TemporaryPruningHookErnie45Moe:
+    """
+    ERNIE 4.5 router with the given experts removed. ERNIE selects the top-k experts by softmax probability plus a
+    per-expert correction bias (moe_statics), and weights them by the softmax probability renormalized over the
+    selected experts. Removing an expert = dropping its logit (softmax over the remaining experts) and its candidacy
+    (its bias alone could otherwise still get it selected with weight 0). Shared experts are a separate module and are
+    not affected.
+    """
+
+    def __init__(self, indices_to_prune: List[int]):
+        self.indices_to_prune = indices_to_prune
+
+    def __call__(self, module, inp, out):
+        # adapted from Ernie4_5_MoeTopKRouter.forward (transformers 5.19), computed in fp32 as there
+        hidden_states = inp[0]
+        router_logits = F.linear(hidden_states.float(), module.weight.float())  # (seq_len, num_experts)
+        router_logits[:, self.indices_to_prune] = -float("inf")
+        routing_weights = F.softmax(router_logits, dim=1, dtype=torch.float)
+        selection_scores = module.moe_statics(routing_weights)
+        selection_scores[:, self.indices_to_prune] = -float("inf")
+        _, selected_experts = torch.topk(selection_scores, module.top_k, dim=-1)
+        routing_weights = torch.gather(routing_weights, dim=-1, index=selected_experts)
+        routing_weights = routing_weights / torch.clamp(routing_weights.sum(dim=-1, keepdim=True), min=module.norm_min)
+        return router_logits, routing_weights.to(hidden_states.dtype), selected_experts
+
+
+# MoE families with expert pruning: (pretrained model class, sparse MoE block class, router hook class). Both routers
+# return (router_logits, routing weights, selected experts), which ExpertUsageHook relies on.
+PRUNABLE_MOE = [
+    (Qwen3MoePreTrainedModel, Qwen3MoeSparseMoeBlock, TemporaryPruningHookQwen3Moe),
+    (Ernie4_5_MoePreTrainedModel, Ernie4_5_MoeSparseMoeBlock, TemporaryPruningHookErnie45Moe),
+]
+
+
+def _moe_family(model):
+    for family in PRUNABLE_MOE:
+        if isinstance(model, family[0]):
+            return family
+    raise ValueError(f"{type(model).__name__} not supported for expert pruning "
+                     f"(supported: {', '.join(f[0].__name__ for f in PRUNABLE_MOE)})")
+
+
+def _moe_routers(model) -> Dict[int, Any]:
+    """{layer index: router module} of the routed-expert MoE layers (ERNIE layer 0 is dense and has none)."""
+    block_cls = _moe_family(model)[1]
+    return {i: layer.mlp.gate for i, layer in enumerate(model.model.layers) if isinstance(layer.mlp, block_cls)}
+
+
+def add_pruning_hooks(model, ranking: Dict[int, List[int]], k: int) -> Tuple[list, Dict[int, List[int]]]:
+    """
+    Prunes the k least important routed experts of every MoE layer (shared experts are never pruned). ranking:
+    {layer index: expert indices, least important first}. With a fixed ranking the pruned sets are nested:
+    pruned(k) ⊂ pruned(k + 1). Returns hook handles and {layer index: pruned expert indices}.
+    """
+    hook_cls = _moe_family(model)[2]
     # every token still needs num_experts_per_tok unpruned experts to route to
     max_k = model.config.num_experts - model.config.num_experts_per_tok
     assert 0 < k <= max_k, f"experts to prune must be in [1, {max_k}]"
     handles = []
     pruned = {}
-    for i, layer in enumerate(model.model.layers):
-        if isinstance(layer.mlp, Qwen3MoeSparseMoeBlock):
-            experts_to_prune = sorted(ranking[i][:k])
-            print("turning off experts", experts_to_prune, "on layer ", i)
-            handles.append(layer.mlp.gate.register_forward_hook(TemporaryPruningHookQwen3Moe(experts_to_prune)))
-            pruned[i] = experts_to_prune
+    for i, router in _moe_routers(model).items():
+        experts_to_prune = sorted(ranking[i][:k])
+        print("turning off experts", experts_to_prune, "on layer ", i)
+        handles.append(router.register_forward_hook(hook_cls(experts_to_prune)))
+        pruned[i] = experts_to_prune
     return handles, pruned
-
-
-def add_pruning_hooks(model, ranking: Dict[int, List[int]], k: int) -> Tuple[list, Dict[int, List[int]]]:
-    """
-    Prunes the k least important experts of every MoE layer. ranking: {layer index: expert indices, least important
-    first}. With a fixed ranking the pruned sets are nested: pruned(k) ⊂ pruned(k + 1).
-    Returns hook handles and {layer index: pruned expert indices}.
-    """
-    if isinstance(model, Qwen3MoePreTrainedModel):
-        return _add_pruning_hooks_qwen3_moe(model, ranking, k)
-    raise ValueError(f"{type(model).__name__} not supported for pruning")
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -130,7 +173,7 @@ IMPORTANCE_METRICS = {
 
 
 class ExpertUsageHook:
-    """Forward hook on a Qwen3 MoE router; accumulates per-expert statistics (fp64)."""
+    """Forward hook on a Qwen3 / ERNIE 4.5 MoE router; accumulates per-expert statistics (fp64)."""
 
     def __init__(self, num_experts: int):
         self.num_experts = num_experts
@@ -200,10 +243,9 @@ def compute_expert_importance(model, tokenizer, calib: Dict[str, Any]) -> Dict[s
     num_experts = model.config.num_experts
     hooks: Dict[int, ExpertUsageHook] = {}
     handles = []
-    for i, layer in enumerate(model.model.layers):
-        if isinstance(layer.mlp, Qwen3MoeSparseMoeBlock):
-            hooks[i] = ExpertUsageHook(num_experts)
-            handles.append(layer.mlp.gate.register_forward_hook(hooks[i]))
+    for i, router in _moe_routers(model).items():
+        hooks[i] = ExpertUsageHook(num_experts)
+        handles.append(router.register_forward_hook(hooks[i]))
     try:
         t0 = time.time()
         chunks = _calibration_chunks(tokenizer, calib)
@@ -479,8 +521,8 @@ def run_remote(
     _register_attention()
     model, tokenizer = _load_model(model_name, ATTN_IMPL)
     pruning_handles, pruned_experts, computed_importance = None, {}, None
-    if k_to_prune > 0 and not isinstance(model, Qwen3MoePreTrainedModel):
-        raise ValueError(f"expert pruning is implemented for Qwen3-MoE only, not {type(model).__name__}")
+    if k_to_prune > 0:
+        _moe_family(model)  # fails before the calibration pass if the model has no pruning support
     if k_to_prune > 0:
         if importance is None:
             importance = computed_importance = compute_expert_importance(model, tokenizer, calib)
