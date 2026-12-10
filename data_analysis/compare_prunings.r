@@ -19,16 +19,30 @@ UNPRUNED_DIR <- file.path(DATA_DIR, "rj_128")
 CONTEXT_LIMIT <- 32768 # Qwen3 native context; later tokens may be noisy
 ALPHA <- 0.01
 
+# TRUE: edges keep their direction (attending token -> attended earlier token) in
+# the disparity filter and in shortest paths. Outputs get a "_directed" suffix,
+# so the two modes do not overwrite each other.
+DIRECTED <- TRUE
+MODE_SUFFIX <- if (DIRECTED) "_directed" else ""
+MODE_LABEL <- if (DIRECTED) "directed" else "undirected"
+# output file name in OUT_DIR, with the mode suffix before the extension
+out_path <- function(name) {
+  file.path(OUT_DIR, sub("(\\.[a-z]+)$", paste0(MODE_SUFFIX, "\\1"), name))
+}
+
 dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
 
 # ---------------------------------------------------------------------------
-# disparity filter (Serrano, Boguna, Vespignani 2009), undirected
+# disparity filter (Serrano, Boguna, Vespignani 2009)
 #
-# For an edge (i, j) with weight w, seen from node i with degree k and
-# strength s: p = w / s, alpha = (1 - p)^(k - 1). An edge is kept if it is
-# significant (alpha < threshold) from at least one of its endpoints. Nodes
-# with degree 1 give alpha = 1, i.e. their only edge is judged by the other
-# endpoint.
+# For an edge with weight w, seen from a node with degree k and strength s:
+# p = w / s, alpha = (1 - p)^(k - 1). Nodes with degree 1 give alpha = 1,
+# i.e. their only edge is judged by the other endpoint.
+#   undirected: k and s count all edges of the node; an edge is kept if it is
+#               significant (alpha < threshold) from at least one endpoint
+#   directed:   edge i -> j is kept if it is significant among the outgoing
+#               edges of i (out-degree, out-strength) or among the incoming
+#               edges of j (in-degree, in-strength)
 # ---------------------------------------------------------------------------
 
 disparity_alpha <- function(w, s, k) {
@@ -45,11 +59,21 @@ node_sum <- function(ids, x, n) {
 
 # returns a logical mask over edges (from, to are 1-based node ids)
 disparity_keep <- function(from, to, w, n, alpha) {
-  k <- tabulate(from, n) + tabulate(to, n)
-  s <- node_sum(from, w, n) + node_sum(to, w, n)
+  out_k <- tabulate(from, n)
+  in_k <- tabulate(to, n)
+  out_s <- node_sum(from, w, n)
+  in_s <- node_sum(to, w, n)
+  # note: ifelse() would return only the first element for a scalar condition
+  if (DIRECTED) {
+    k_from <- out_k; s_from <- out_s
+    k_to <- in_k; s_to <- in_s
+  } else {
+    k_from <- k_to <- out_k + in_k
+    s_from <- s_to <- out_s + in_s
+  }
   pmin(
-    disparity_alpha(w, s[from], k[from]),
-    disparity_alpha(w, s[to], k[to])
+    disparity_alpha(w, s_from[from], k_from[from]),
+    disparity_alpha(w, s_to[to], k_to[to])
   ) < alpha
 }
 
@@ -79,17 +103,21 @@ PMF_MAX_QUANTILE <- 0.99
 #              elen = data.frame(bin_lo, bin_hi, n_edges),
 #              elen_pmf = data.frame(length, n_edges) for every length with n_edges > 0).
 # Mean distance and the distribution come from one distance_table() call
-# (unweighted, each unordered pair once), so the all-pairs search runs once.
+# (unweighted), so the all-pairs search runs once. Undirected: each unordered
+# pair counted once. Directed: ordered pairs, and as edges point to earlier
+# tokens only pairs (later, earlier) can be connected; the mean is over
+# connected pairs. Clustering (transitivity), components (weak) and degree
+# (in + out) ignore direction in both modes.
 backbone_stats <- function(from, to, w, n, label) {
   n_edges <- length(w)
   keep <- disparity_keep(from, to, w, n, ALPHA)
   n_kept <- sum(keep)
   cat(sprintf(
-    "[%s] %d nodes, kept %d / %d edges (%.3f%%)\n",
-    label, n, n_kept, n_edges, 100 * n_kept / n_edges
+    "[%s, %s] %d nodes, kept %d / %d edges (%.3f%%)\n",
+    label, MODE_LABEL, n, n_kept, n_edges, 100 * n_kept / n_edges
   ))
 
-  g <- make_graph(rbind(from[keep], to[keep]), n = n, directed = FALSE)
+  g <- make_graph(rbind(from[keep], to[keep]), n = n, directed = DIRECTED)
   # edge length: distance between token positions (renumbering keeps differences)
   elen <- from[keep] - to[keep]
   rm(keep)
@@ -98,7 +126,7 @@ backbone_stats <- function(from, to, w, n, label) {
   elen_exact <- tabulate(elen)
   elen_nz <- which(elen_exact > 0)
   comps <- components(g)
-  dt <- distance_table(g, directed = FALSE)
+  dt <- distance_table(g, directed = DIRECTED)
   counts <- dt$res # counts[d] = number of node pairs at distance d
   mean_dist <- sum(seq_along(counts) * counts) / sum(counts)
   # mean over nodes with degree >= 2 (local clustering is undefined below that)
@@ -134,7 +162,7 @@ backbone_stats <- function(from, to, w, n, label) {
   )
 }
 
-DISTR_DIR <- file.path(OUT_DIR, "distance_distributions")
+DISTR_DIR <- file.path(OUT_DIR, paste0("distance_distributions", MODE_SUFFIX))
 dir.create(DISTR_DIR, showWarnings = FALSE, recursive = TRUE)
 
 # bar plot of the share of connected node pairs at each distance, mean marked
@@ -149,9 +177,9 @@ plot_distance_distribution <- function(distr, mean_dist, experts, variant) {
     ylim = c(0, 1.08 * max(frac)),
     las = 1,
     xlab = "shortest-path distance (hops)",
-    ylab = "fraction of connected node pairs",
+    ylab = if (DIRECTED) "fraction of connected ordered pairs" else "fraction of connected node pairs",
     main = sprintf("Distance distribution: %d experts kept, %s", experts, VARIANTS[[variant]]),
-    sub = sprintf("disparity backbone, alpha = %g, first %d tokens", ALPHA, CONTEXT_LIMIT),
+    sub = sprintf("%s disparity backbone, alpha = %g, first %d tokens", MODE_LABEL, ALPHA, CONTEXT_LIMIT),
     cex.sub = 0.8
   )
   box(bty = "l")
@@ -164,7 +192,7 @@ plot_distance_distribution <- function(distr, mean_dist, experts, variant) {
   cat("saved", png_path, "\n")
 }
 
-ELEN_DIR <- file.path(OUT_DIR, "edge_length_distributions")
+ELEN_DIR <- file.path(OUT_DIR, paste0("edge_length_distributions", MODE_SUFFIX))
 dir.create(ELEN_DIR, showWarnings = FALSE, recursive = TRUE)
 
 # histogram of backbone edge lengths on a log x axis (power-of-2 bins), median marked
@@ -180,7 +208,7 @@ plot_edge_length_distribution <- function(elen, median_len, experts, variant) {
     xlab = "edge length = position difference (tokens, log scale)",
     ylab = "fraction of backbone edges",
     main = sprintf("Edge length distribution: %d experts kept, %s", experts, VARIANTS[[variant]]),
-    sub = sprintf("disparity backbone, alpha = %g, first %d tokens, bins [2^k, 2^(k+1))", ALPHA, CONTEXT_LIMIT),
+    sub = sprintf("%s disparity backbone, alpha = %g, first %d tokens, bins [2^k, 2^(k+1))", MODE_LABEL, ALPHA, CONTEXT_LIMIT),
     cex.sub = 0.8
   )
   rect(lo, 0, hi, frac, col = "steelblue", border = "white")
@@ -278,8 +306,8 @@ plot_edge_length_pmf <- function(pmf, experts, variant) {
   )
   mtext(
     sprintf(
-      "disparity backbone, alpha = %g, first %d tokens; lengths <= %d (%g%% of edges); fits weighted by edge counts",
-      ALPHA, CONTEXT_LIMIT, max_len, 100 * PMF_MAX_QUANTILE
+      "%s disparity backbone, alpha = %g, first %d tokens; lengths <= %d (%g%% of edges); fits weighted by edge counts",
+      MODE_LABEL, ALPHA, CONTEXT_LIMIT, max_len, 100 * PMF_MAX_QUANTILE
     ),
     side = 1, outer = TRUE, line = 0.3, cex = 0.8
   )
@@ -287,7 +315,7 @@ plot_edge_length_pmf <- function(pmf, experts, variant) {
   cat("saved", png_path, "\n")
 
   data.frame(
-    experts_kept = experts, variant = variant,
+    experts_kept = experts, variant = variant, directed = DIRECTED,
     max_length = max_len, quantile = PMF_MAX_QUANTILE,
     geo_intercept = a, geo_slope = b, geo_r_squared = r2_geo,
     p_from_slope = 1 - exp(b), p_mle = p_mle,
@@ -384,26 +412,27 @@ geo_fits <- do.call(rbind, lapply(results, `[[`, "geo_fits"))
 results <- do.call(rbind, lapply(results, `[[`, "stats"))
 results$alpha <- ALPHA
 results$context_limit <- CONTEXT_LIMIT
+results$directed <- DIRECTED
 
 # one row per (model, variant)
-csv_path <- file.path(OUT_DIR, "prunings_disparity.csv")
+csv_path <- out_path("prunings_disparity.csv")
 write.csv(results, csv_path, row.names = FALSE)
 cat("saved", csv_path, "\n")
 
 # one row per (model, variant, distance)
-distr_csv <- file.path(OUT_DIR, "distance_distributions.csv")
+distr_csv <- out_path("distance_distributions.csv")
 write.csv(distributions, distr_csv, row.names = FALSE)
 cat("saved", distr_csv, "\n")
 
 # one row per (model, variant, length bin); bin_hi is inclusive
-elen_csv <- file.path(OUT_DIR, "edge_length_distributions.csv")
+elen_csv <- out_path("edge_length_distributions.csv")
 write.csv(edge_lengths, elen_csv, row.names = FALSE)
 cat("saved", elen_csv, "\n")
 
 # exact lengths (only those with at least one edge) and the geometric / power-law fits
-pmf_csv <- file.path(OUT_DIR, "edge_length_pmf.csv")
+pmf_csv <- out_path("edge_length_pmf.csv")
 write.csv(edge_length_pmf, pmf_csv, row.names = FALSE)
-geo_csv <- file.path(OUT_DIR, "edge_length_fits.csv")
+geo_csv <- out_path("edge_length_fits.csv")
 write.csv(geo_fits, geo_csv, row.names = FALSE)
 cat("saved", pmf_csv, "and", geo_csv, "\n")
 
@@ -421,13 +450,13 @@ METRICS <- list(
 plot_metric_vs_experts <- function(results, metric, variant) {
   m <- METRICS[[metric]]
   res <- results[results$variant == variant, ]
-  png_path <- file.path(OUT_DIR, sprintf("prunings_mean_%s%s.png", metric, variant_suffix(variant)))
+  png_path <- out_path(sprintf("prunings_mean_%s%s.png", metric, variant_suffix(variant)))
   png(png_path, width = 1600, height = 1100, res = 200)
   plot(
     res$experts_kept, res[[m$col]],
     type = "b", pch = 19, xaxt = "n", las = 1,
     xlab = "experts kept (of 128)", ylab = m$label,
-    main = sprintf("Disparity backbone (alpha = %g), first %d tokens, %s", ALPHA, CONTEXT_LIMIT, VARIANTS[[variant]])
+    main = sprintf("%s disparity backbone (alpha = %g), first %d tokens, %s", MODE_LABEL, ALPHA, CONTEXT_LIMIT, VARIANTS[[variant]])
   )
   axis(1, at = res$experts_kept)
   grid()
@@ -485,23 +514,23 @@ plot_ppl_vs_metric <- function(stats_csv, ppl_csv, out_dir, metric, variant = "a
   out <- both
   names(out)[names(out) == "x"] <- m$col
   out$fitted_perplexity <- exp(fitted(fit))
-  data_csv <- file.path(out_dir, sprintf("ppl_vs_%s%s.csv", metric, suffix))
+  data_csv <- file.path(out_dir, sprintf("ppl_vs_%s%s%s.csv", metric, suffix, MODE_SUFFIX))
   write.csv(out, data_csv, row.names = FALSE)
-  fit_csv <- file.path(out_dir, sprintf("ppl_vs_%s_fit%s.csv", metric, suffix))
+  fit_csv <- file.path(out_dir, sprintf("ppl_vs_%s_fit%s%s.csv", metric, suffix, MODE_SUFFIX))
   write.csv(
     data.frame(metric = m$col, variant = variant, intercept = a, slope = b, r_squared = r2,
-               n = nrow(both), alpha = ALPHA),
+               n = nrow(both), alpha = ALPHA, directed = DIRECTED),
     fit_csv, row.names = FALSE
   )
   cat("saved", data_csv, "and", fit_csv, "\n")
 
-  png_path <- file.path(out_dir, sprintf("ppl_vs_%s%s.png", metric, suffix))
+  png_path <- file.path(out_dir, sprintf("ppl_vs_%s%s%s.png", metric, suffix, MODE_SUFFIX))
   png(png_path, width = 1600, height = 1200, res = 200)
   plot(
     both$x, both$perplexity,
     log = "xy", pch = 19,
     xlab = sprintf("%s (log)", m$label), ylab = "C4 perplexity (log)",
-    main = sprintf("Perplexity vs backbone %s\n(alpha = %g, %s)", m$label, ALPHA, VARIANTS[[variant]])
+    main = sprintf("Perplexity vs backbone %s\n(%s, alpha = %g, %s)", m$label, MODE_LABEL, ALPHA, VARIANTS[[variant]])
   )
   xs <- exp(seq(log(min(both$x)), log(max(both$x)), length.out = 200))
   lines(xs, exp(predict(fit, newdata = data.frame(x = xs))), col = "firebrick", lwd = 2)
