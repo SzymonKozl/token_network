@@ -590,15 +590,19 @@ if (ANALYZE_GRAPHS) {
 variant_suffix <- function(variant) if (variant == "all") "" else paste0("_", variant)
 
 # metrics compared across models: column in prunings_disparity.csv, axis label,
-# file name stem of the vs-experts plot (prunings_<file>.png) and the symbol used
-# in the fit formula; the list name is the stem of the perplexity plot (ppl_vs_<name>.png)
+# file name stem of the vs-experts plot (prunings_<file>.png), the symbol used
+# in the fit formula, whether the perplexity plot has a log x axis (log_x, default
+# TRUE; the fit is log-log either way) and whether it shows the fitted line
+# (show_fit, default TRUE; the fit CSVs are written either way); the list name is the
+# stem of the perplexity plot (ppl_vs_<name>.png)
 METRICS <- list(
   distance = list(col = "mean_distance", label = "mean shortest-path distance",
                   file = "mean_distance", symbol = "d"),
   clustering = list(col = "mean_clustering", label = "mean local clustering coefficient",
                     file = "mean_clustering", symbol = "C"),
   small_world = list(col = "small_world_sigma", label = "small-world coefficient sigma",
-                     file = "small_world_sigma", symbol = "σ")
+                     file = "small_world_sigma", symbol = "σ", log_x = FALSE,
+                     show_fit = FALSE)
 )
 
 # metric vs experts kept, one plot per variant
@@ -681,26 +685,31 @@ plot_ppl_vs_metric <- function(stats_csv, ppl_csv, out_dir, metric, variant = "a
   )
   cat("saved", data_csv, "and", fit_csv, "\n")
 
+  log_x <- !isFALSE(m$log_x)
+  show_fit <- !isFALSE(m$show_fit)
   png_path <- file.path(out_dir, sprintf("ppl_vs_%s%s%s.png", metric, suffix, MODE_SUFFIX))
   png(png_path, width = 1600, height = 1200, res = 200)
   plot(
     both$x, both$perplexity,
-    log = "xy", pch = 19,
-    xlab = sprintf("%s (log)", m$label), ylab = "C4 perplexity (log)",
+    log = if (log_x) "xy" else "y", pch = 19,
+    xlab = paste0(m$label, if (log_x) " (log)", if (!show_fit) "; point labels: experts kept"),
+    ylab = "C4 perplexity (log)",
     main = sprintf("Perplexity vs backbone %s\n(%s, alpha = %g, %s%s)", m$label, MODE_LABEL, ALPHA, VARIANTS[[variant]],
                    if (REVERSE) ", reverse pruning" else "")
   )
-  xs <- exp(seq(log(min(both$x)), log(max(both$x)), length.out = 200))
-  lines(xs, exp(predict(fit, newdata = data.frame(x = xs))), col = "firebrick", lwd = 2)
   text(both$x, both$perplexity, labels = both$experts_kept, pos = 4, cex = 0.7, xpd = NA)
-  legend(
-    if (b >= 0) "topleft" else "topright",
-    bty = "n", col = c("black", "firebrick"), pch = c(19, NA), lty = c(NA, 1), lwd = c(NA, 2),
-    legend = c(
-      "model (label: experts kept)",
-      sprintf("log ppl = %.3f %s %.3f log %s  (R² = %.3f)", a, if (b >= 0) "+" else "-", abs(b), m$symbol, r2)
+  if (show_fit) {
+    xs <- if (log_x) exp(seq(log(min(both$x)), log(max(both$x)), length.out = 200)) else seq(min(both$x), max(both$x), length.out = 200)
+    lines(xs, exp(predict(fit, newdata = data.frame(x = xs))), col = "firebrick", lwd = 2)
+    legend(
+      if (b >= 0) "topleft" else "topright",
+      bty = "n", col = c("black", "firebrick"), pch = c(19, NA), lty = c(NA, 1), lwd = c(NA, 2),
+      legend = c(
+        "model (label: experts kept)",
+        sprintf("log ppl = %.3f %s %.3f log %s  (R² = %.3f)", a, if (b >= 0) "+" else "-", abs(b), m$symbol, r2)
+      )
     )
-  )
+  }
   grid(equilogs = FALSE)
   dev.off()
   cat("saved", png_path, "\n")
