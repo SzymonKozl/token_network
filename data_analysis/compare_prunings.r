@@ -1,22 +1,70 @@
 library(arrow)
 library(dplyr)
 library(igraph)
+library(jsonlite)
 
-# Compares attention graphs of pruned models: data/rj_{experts kept}/attention.
+# Compares attention graphs of pruned models: data/{model}/{run dir}/attention.
 # For each model: disparity-filter backbone, then mean shortest-path distance
-# (with its distribution), mean local clustering coefficient and the
-# distribution of edge lengths (token position differences).
+# (with its distribution), mean local clustering coefficient, small-world
+# coefficient sigma and the distribution of edge lengths (token position
+# differences).
 #
 # Memory: one model at a time. The full graph is never built as an igraph
 # object; the disparity filter runs on plain edge vectors and only the
 # (much smaller) backbone becomes an igraph graph.
 
-DATA_DIR <- "./data"
-OUT_DIR <- "./data_analysis/results"
-PPL_CSV <- file.path(OUT_DIR, "perplexity_c4.csv") # from perplexity.py
-# unpruned model: does not depend on the pruning method, shared by all of them
-UNPRUNED_DIR <- file.path(DATA_DIR, "rj_128")
-CONTEXT_LIMIT <- 32768 # Qwen3 native context; later tokens may be noisy
+# which model to analyze: a name in MODELS
+MODEL <- "qwen"
+# TRUE: runs pruned in reverse order (most important experts first,
+# perplexity.py / attention_topk.py --reverse-pruning), dirs rj_c4probrev_*;
+# the unpruned run is shared. Results go to results/{model}_rev.
+REVERSE <- FALSE
+
+# per model:
+#   n_experts     - routed experts per MoE layer (unpruned)
+#   pruned        - regex for the pruned run dirs inside data/{model}
+#                   (forward order; REVERSE uses REVERSE_PRUNED for all models)
+#   unpruned      - dir of the unpruned run: does not depend on the pruning
+#                   method, shared by all of them (NULL: none)
+#   context_limit - tokens analyzed; later tokens may be noisy past the
+#                   native context
+#   sink_tokens   - attention sinks: 0-based token positions removed (with all
+#                   their edges) in the second variant; positions >= the graph
+#                   size are ignored. Specific to the input text (romeo_juliet_en):
+#                   found as the tokens receiving most attention mass and being
+#                   the top-attended predecessor of most tokens
+# Experts kept are read from run_config.json (n_experts - experts_to_prune),
+# not from the dir name.
+MODELS <- list(
+  qwen = list(
+    n_experts = 128L,
+    pruned = "^rj_c4prob_[0-9]+$",
+    unpruned = "rj_128",
+    context_limit = 32768, # Qwen3 native context
+    sink_tokens = c(0L) # "R": ~50% of attention mass; no sink left at 16 experts
+  ),
+  ernie = list(
+    n_experts = 64L,
+    pruned = "^rj_[0-9]+$",
+    unpruned = "rj_64",
+    context_limit = 131072, # ERNIE 4.5 native context
+    # "R", "\n", " ": together ~30-40% of attention mass; 6 is the top-attended
+    # token of nearly every token, 71 takes over at 8 experts
+    sink_tokens = c(0L, 6L, 71L)
+  )
+)
+REVERSE_PRUNED <- "^rj_c4probrev_[0-9]+$"
+CFG <- MODELS[[MODEL]]
+stopifnot(!is.null(CFG))
+if (REVERSE) CFG$pruned <- REVERSE_PRUNED
+ORDER_LABEL <- if (REVERSE) "most important pruned first" else "least important pruned first"
+
+DATA_DIR <- file.path("./data", MODEL)
+OUT_DIR <- file.path("./data_analysis/results", paste0(MODEL, if (REVERSE) "_rev"))
+PPL_CSV <- file.path(OUT_DIR, "perplexity_c4.csv") # from perplexity.py; skipped if missing
+N_EXPERTS <- CFG$n_experts
+CONTEXT_LIMIT <- CFG$context_limit
+SINK_TOKENS <- CFG$sink_tokens
 ALPHA <- 0.01
 
 # TRUE: edges keep their direction (attending token -> attended earlier token) in
@@ -25,6 +73,9 @@ ALPHA <- 0.01
 DIRECTED <- TRUE
 MODE_SUFFIX <- if (DIRECTED) "_directed" else ""
 MODE_LABEL <- if (DIRECTED) "directed" else "undirected"
+# FALSE: skip the graph analysis and only redraw the summary plots (metric vs
+# experts kept, perplexity vs metric) from an existing prunings_disparity CSV
+ANALYZE_GRAPHS <- FALSE
 # output file name in OUT_DIR, with the mode suffix before the extension
 out_path <- function(name) {
   file.path(OUT_DIR, sub("(\\.[a-z]+)$", paste0(MODE_SUFFIX, "\\1"), name))
@@ -81,24 +132,82 @@ disparity_keep <- function(from, to, w, n, alpha) {
 weight_keep <- function(w, thold) w > thold
 
 # ---------------------------------------------------------------------------
+# small-world coefficient (Humphries & Gurney 2008)
+#
+# sigma = (C / C_rand) / (L / L_rand), with C the mean local clustering and L
+# the mean shortest-path distance of the backbone, against an Erdos-Renyi graph
+# with the same number of nodes n and edges m (analytic approximations; sampling
+# random graphs would need another all-pairs search per run):
+#   C_rand = <k> / (n - 1), <k> = 2m / n (clustering ignores direction)
+#   L_rand = ln(n) / ln(k_path), k_path = <k> undirected, m / n (mean
+#            out-degree) directed, matching how L is computed
+# sigma > 1: small world. NA when k_path <= 1 (no giant component in the
+# random graph, the approximation breaks down). Caveat (directed): the backbone
+# is a DAG (edges point to earlier tokens), a directed ER graph is not.
+# Works on vectors, so it also runs on CSVs written before sigma was added.
+# ---------------------------------------------------------------------------
+
+small_world <- function(n, m, mean_dist, mean_clust, directed = DIRECTED) {
+  k_mean <- 2 * m / n
+  k_path <- ifelse(directed, m / n, k_mean)
+  c_rand <- k_mean / (n - 1)
+  l_rand <- ifelse(k_path > 1, log(n) / log(k_path), NA_real_)
+  data.frame(
+    clustering_random = c_rand,
+    distance_random = l_rand,
+    small_world_sigma = (mean_clust / c_rand) / (mean_dist / l_rand)
+  )
+}
+
+# adds the small_world() columns to a prunings_disparity table (replacing any)
+add_small_world <- function(stats) {
+  directed <- if ("directed" %in% names(stats)) as.logical(stats$directed) else DIRECTED
+  sw <- small_world(stats$n_nodes, stats$n_edges_kept, stats$mean_distance,
+                    stats$mean_clustering, directed)
+  stats[names(sw)] <- sw
+  stats
+}
+
+# ---------------------------------------------------------------------------
 # per-model analysis
 #
 # Two variants per model:
-#   all        - the whole graph
-#   no_token0  - token 0 (attention sink: the top-attended token of every
-#                token in the less pruned models) removed together with its
-#                edges BEFORE the disparity filter, so significance is judged
-#                among the remaining edges only
+#   all            - the whole graph
+#   no_token<ids>  - the SINK_TOKENS (attention sinks, see MODELS) removed
+#                    together with their edges BEFORE the disparity filter, so
+#                    significance is judged among the remaining edges only. Named no_token0 for SINK_TOKENS = 0,
+#                    no_token0_1 for c(0, 1), etc.
 # ---------------------------------------------------------------------------
 
-VARIANTS <- c(all = "all tokens", no_token0 = "token 0 removed")
+SINK_TOKENS <- sort(unique(as.integer(SINK_TOKENS)))
+stopifnot(length(SINK_TOKENS) > 0, all(SINK_TOKENS >= 0))
+SINK_VARIANT <- paste0("no_token", paste(SINK_TOKENS, collapse = "_"))
+VARIANTS <- c(
+  all = "all tokens",
+  setNames(
+    sprintf("%s %s removed", if (length(SINK_TOKENS) > 1) "tokens" else "token",
+            paste(SINK_TOKENS, collapse = ", ")),
+    SINK_VARIANT
+  )
+)
 
-# edge length bins: [2^k, 2^(k+1)), k = 0..15, covers lengths 1..65535
-LENGTH_BREAKS <- 2^(0:16)
+# plot label for the tokens analyzed; n_tokens: graph size before sink removal
+# (min of text length and CONTEXT_LIMIT), one value or one per run. "first N"
+# only when the text was cut at CONTEXT_LIMIT, "all N" when it is shorter.
+tokens_label <- function(n_tokens) {
+  n <- range(n_tokens)
+  count <- if (n[1] == n[2]) sprintf("%d", n[1]) else sprintf("%d-%d", n[1], n[2])
+  sprintf("%s %s tokens", if (n[2] >= CONTEXT_LIMIT) "first" else "all", count)
+}
+
+# edge length bins: [2^k, 2^(k+1)), covering every length below CONTEXT_LIMIT
+LENGTH_BREAKS <- 2^(0:ceiling(log2(CONTEXT_LIMIT)))
 # geometric check of edge lengths: plot and fit lengths up to this quantile
 # (the far tail is sparse: mostly counts of 0 or 1); set to 1 to use all
 PMF_MAX_QUANTILE <- 0.99
 
+# pos: original token position of each node (node ids are renumbered when sinks
+# are removed, so edge lengths are computed from positions, not node ids).
 # Returns list(stats = one-row data.frame, distr = data.frame(distance, n_pairs),
 #              elen = data.frame(bin_lo, bin_hi, n_edges),
 #              elen_pmf = data.frame(length, n_edges) for every length with n_edges > 0).
@@ -108,7 +217,7 @@ PMF_MAX_QUANTILE <- 0.99
 # tokens only pairs (later, earlier) can be connected; the mean is over
 # connected pairs. Clustering (transitivity), components (weak) and degree
 # (in + out) ignore direction in both modes.
-backbone_stats <- function(from, to, w, n, label) {
+backbone_stats <- function(from, to, w, n, pos, label) {
   n_edges <- length(w)
   keep <- disparity_keep(from, to, w, n, ALPHA)
   n_kept <- sum(keep)
@@ -118,8 +227,8 @@ backbone_stats <- function(from, to, w, n, label) {
   ))
 
   g <- make_graph(rbind(from[keep], to[keep]), n = n, directed = DIRECTED)
-  # edge length: distance between token positions (renumbering keeps differences)
-  elen <- from[keep] - to[keep]
+  # edge length: distance between original token positions
+  elen <- pos[from[keep]] - pos[to[keep]]
   rm(keep)
   stopifnot(all(elen >= 1), max(elen) < max(LENGTH_BREAKS))
   elen_counts <- hist(elen, breaks = LENGTH_BREAKS, right = FALSE, plot = FALSE)$counts
@@ -131,9 +240,10 @@ backbone_stats <- function(from, to, w, n, label) {
   mean_dist <- sum(seq_along(counts) * counts) / sum(counts)
   # mean over nodes with degree >= 2 (local clustering is undefined below that)
   mean_clust <- transitivity(g, type = "localaverage", isolates = "NaN")
+  sw <- small_world(n, n_kept, mean_dist, mean_clust)
   cat(sprintf(
-    "[%s] mean distance %.4f, mean local clustering %.4f, %d components\n",
-    label, mean_dist, mean_clust, comps$no
+    "[%s] mean distance %.4f (random %.4f), mean local clustering %.4f (random %.3g), small-world sigma %.3f, %d components\n",
+    label, mean_dist, sw$distance_random, mean_clust, sw$clustering_random, sw$small_world_sigma, comps$no
   ))
 
   list(
@@ -148,6 +258,7 @@ backbone_stats <- function(from, to, w, n, label) {
       mean_distance = mean_dist,
       max_distance = length(counts),
       mean_clustering = mean_clust,
+      sw,
       frac_nodes_degree_lt2 = mean(degree(g) < 2),
       mean_edge_length = mean(elen),
       median_edge_length = median(elen)
@@ -166,7 +277,7 @@ DISTR_DIR <- file.path(OUT_DIR, paste0("distance_distributions", MODE_SUFFIX))
 dir.create(DISTR_DIR, showWarnings = FALSE, recursive = TRUE)
 
 # bar plot of the share of connected node pairs at each distance, mean marked
-plot_distance_distribution <- function(distr, mean_dist, experts, variant) {
+plot_distance_distribution <- function(distr, mean_dist, experts, variant, n_tokens) {
   png_path <- file.path(DISTR_DIR, sprintf("distance_distribution_%s_%03d.png", variant, experts))
   png(png_path, width = 1600, height = 1100, res = 200)
   frac <- distr$n_pairs / sum(distr$n_pairs)
@@ -179,7 +290,7 @@ plot_distance_distribution <- function(distr, mean_dist, experts, variant) {
     xlab = "shortest-path distance (hops)",
     ylab = if (DIRECTED) "fraction of connected ordered pairs" else "fraction of connected node pairs",
     main = sprintf("Distance distribution: %d experts kept, %s", experts, VARIANTS[[variant]]),
-    sub = sprintf("%s disparity backbone, alpha = %g, first %d tokens", MODE_LABEL, ALPHA, CONTEXT_LIMIT),
+    sub = sprintf("%s disparity backbone, alpha = %g, %s", MODE_LABEL, ALPHA, tokens_label(n_tokens)),
     cex.sub = 0.8
   )
   box(bty = "l")
@@ -196,7 +307,7 @@ ELEN_DIR <- file.path(OUT_DIR, paste0("edge_length_distributions", MODE_SUFFIX))
 dir.create(ELEN_DIR, showWarnings = FALSE, recursive = TRUE)
 
 # histogram of backbone edge lengths on a log x axis (power-of-2 bins), median marked
-plot_edge_length_distribution <- function(elen, median_len, experts, variant) {
+plot_edge_length_distribution <- function(elen, median_len, experts, variant, n_tokens) {
   png_path <- file.path(ELEN_DIR, sprintf("edge_length_%s_%03d.png", variant, experts))
   png(png_path, width = 1600, height = 1100, res = 200)
   frac <- elen$n_edges / sum(elen$n_edges)
@@ -208,7 +319,7 @@ plot_edge_length_distribution <- function(elen, median_len, experts, variant) {
     xlab = "edge length = position difference (tokens, log scale)",
     ylab = "fraction of backbone edges",
     main = sprintf("Edge length distribution: %d experts kept, %s", experts, VARIANTS[[variant]]),
-    sub = sprintf("%s disparity backbone, alpha = %g, first %d tokens, bins [2^k, 2^(k+1))", MODE_LABEL, ALPHA, CONTEXT_LIMIT),
+    sub = sprintf("%s disparity backbone, alpha = %g, %s, bins [2^k, 2^(k+1))", MODE_LABEL, ALPHA, tokens_label(n_tokens)),
     cex.sub = 0.8
   )
   rect(lo, 0, hi, frac, col = "steelblue", border = "white")
@@ -231,7 +342,7 @@ plot_edge_length_distribution <- function(elen, median_len, experts, variant) {
 # comparison. Fits use lengths up to the PMF_MAX_QUANTILE quantile (the MLE is
 # then only approximately that of the truncated geometric).
 # Returns one row with all fits.
-plot_edge_length_pmf <- function(pmf, experts, variant) {
+plot_edge_length_pmf <- function(pmf, experts, variant, n_tokens) {
   total <- sum(pmf$n_edges)
   cum <- cumsum(pmf$n_edges) / total
   max_len <- pmf$length[which(cum >= PMF_MAX_QUANTILE)[1]]
@@ -306,8 +417,8 @@ plot_edge_length_pmf <- function(pmf, experts, variant) {
   )
   mtext(
     sprintf(
-      "%s disparity backbone, alpha = %g, first %d tokens; lengths <= %d (%g%% of edges); fits weighted by edge counts",
-      MODE_LABEL, ALPHA, CONTEXT_LIMIT, max_len, 100 * PMF_MAX_QUANTILE
+      "%s disparity backbone, alpha = %g, %s; lengths <= %d (%g%% of edges); fits weighted by edge counts",
+      MODE_LABEL, ALPHA, tokens_label(n_tokens), max_len, 100 * PMF_MAX_QUANTILE
     ),
     side = 1, outer = TRUE, line = 0.3, cex = 0.8
   )
@@ -344,26 +455,37 @@ analyze_model <- function(path, experts) {
   gc(verbose = FALSE)
 
   res <- list()
-  res$all <- backbone_stats(from, to, w, n, sprintf("%d experts, all", experts))
+  res$all <- backbone_stats(from, to, w, n, seq_len(n) - 1L, sprintf("%d experts, all", experts))
   gc(verbose = FALSE)
 
-  # token 0 is node 1; it attends to nothing, so it only appears in `to`.
-  # Remaining nodes are renumbered 1..n-1.
-  stopifnot(all(from != 1L))
-  drop <- to == 1L
-  from <- from[!drop] - 1L
-  to <- to[!drop] - 1L
+  # drop the sink nodes and every edge touching them (token t is node t + 1);
+  # remaining nodes are renumbered 1..n_left, keeping their order
+  sinks <- SINK_TOKENS[SINK_TOKENS < n]
+  if (length(sinks) < length(SINK_TOKENS)) {
+    warning("[", experts, " experts] sink tokens beyond the graph ignored: ",
+            paste(setdiff(SINK_TOKENS, sinks), collapse = ", "))
+  }
+  is_sink <- logical(n)
+  is_sink[sinks + 1L] <- TRUE
+  new_id <- cumsum(!is_sink) # old node id -> new node id (unused for sinks)
+  drop <- is_sink[from] | is_sink[to]
+  from <- new_id[from[!drop]]
+  to <- new_id[to[!drop]]
   w <- w[!drop]
-  rm(drop)
+  pos <- which(!is_sink) - 1L # new node id -> original token position
+  rm(drop, new_id, is_sink)
   gc(verbose = FALSE)
-  res$no_token0 <- backbone_stats(from, to, w, n - 1L, sprintf("%d experts, no token 0", experts))
+  res[[SINK_VARIANT]] <- backbone_stats(
+    from, to, w, length(pos), pos,
+    sprintf("%d experts, %s", experts, VARIANTS[[SINK_VARIANT]])
+  )
 
   for (variant in names(res)) {
-    plot_distance_distribution(res[[variant]]$distr, res[[variant]]$stats$mean_distance, experts, variant)
-    plot_edge_length_distribution(res[[variant]]$elen, res[[variant]]$stats$median_edge_length, experts, variant)
+    plot_distance_distribution(res[[variant]]$distr, res[[variant]]$stats$mean_distance, experts, variant, n)
+    plot_edge_length_distribution(res[[variant]]$elen, res[[variant]]$stats$median_edge_length, experts, variant, n)
   }
   geo_fits <- do.call(rbind, lapply(names(res), function(v) {
-    plot_edge_length_pmf(res[[v]]$elen_pmf, experts, v)
+    plot_edge_length_pmf(res[[v]]$elen_pmf, experts, v, n)
   }))
   list(
     stats = do.call(rbind, lapply(names(res), function(v) {
@@ -389,74 +511,108 @@ analyze_model <- function(path, experts) {
 # run over all models
 # ---------------------------------------------------------------------------
 
-model_dirs <- list.dirs(DATA_DIR, recursive = FALSE)
-model_dirs <- model_dirs[grepl("^rj_c4prob_[0-9]+$", basename(model_dirs))]
-experts <- as.integer(sub("^rj_c4prob_", "", basename(model_dirs)))
-if (dir.exists(UNPRUNED_DIR)) {
-  model_dirs <- c(model_dirs, UNPRUNED_DIR)
-  experts <- c(experts, 128L)
-}
-ord <- order(experts)
-model_dirs <- model_dirs[ord]
-experts <- experts[ord]
-
-results <- vector("list", length(model_dirs))
-for (i in seq_along(model_dirs)) {
-  results[[i]] <- analyze_model(model_dirs[i], experts[i])
-  gc(verbose = FALSE)
-}
-distributions <- do.call(rbind, lapply(results, `[[`, "distr"))
-edge_lengths <- do.call(rbind, lapply(results, `[[`, "elen"))
-edge_length_pmf <- do.call(rbind, lapply(results, `[[`, "elen_pmf"))
-geo_fits <- do.call(rbind, lapply(results, `[[`, "geo_fits"))
-results <- do.call(rbind, lapply(results, `[[`, "stats"))
-results$alpha <- ALPHA
-results$context_limit <- CONTEXT_LIMIT
-results$directed <- DIRECTED
-
-# one row per (model, variant)
 csv_path <- out_path("prunings_disparity.csv")
-write.csv(results, csv_path, row.names = FALSE)
-cat("saved", csv_path, "\n")
 
-# one row per (model, variant, distance)
-distr_csv <- out_path("distance_distributions.csv")
-write.csv(distributions, distr_csv, row.names = FALSE)
-cat("saved", distr_csv, "\n")
+if (ANALYZE_GRAPHS) {
+  model_dirs <- list.dirs(DATA_DIR, recursive = FALSE)
+  model_dirs <- model_dirs[grepl(CFG$pruned, basename(model_dirs))]
+  if (length(model_dirs) == 0) stop("no pruned runs matching ", CFG$pruned, " in ", DATA_DIR)
+  if (!is.null(CFG$unpruned)) {
+    unpruned_dir <- file.path(DATA_DIR, CFG$unpruned)
+    if (dir.exists(unpruned_dir)) {
+      model_dirs <- union(model_dirs, unpruned_dir)
+    } else {
+      warning("no unpruned run at ", unpruned_dir)
+    }
+  }
+  stopifnot(length(model_dirs) > 0)
 
-# one row per (model, variant, length bin); bin_hi is inclusive
-elen_csv <- out_path("edge_length_distributions.csv")
-write.csv(edge_lengths, elen_csv, row.names = FALSE)
-cat("saved", elen_csv, "\n")
+  # experts kept per MoE layer, from the run config; also checks the pruning order
+  experts_kept <- function(dir) {
+    run_cfg <- fromJSON(file.path(dir, "run_config.json"))
+    n_pruned <- run_cfg$experts_to_prune
+    if (is.null(n_pruned)) n_pruned <- 0L
+    if (n_pruned > 0 && isTRUE(run_cfg$pruning$reverse) != REVERSE) {
+      stop(dir, ": pruning order does not match REVERSE = ", REVERSE)
+    }
+    N_EXPERTS - as.integer(n_pruned)
+  }
+  experts <- vapply(model_dirs, experts_kept, integer(1), USE.NAMES = FALSE)
+  stopifnot(!anyDuplicated(experts), all(experts >= 1))
+  ord <- order(experts)
+  model_dirs <- model_dirs[ord]
+  experts <- experts[ord]
 
-# exact lengths (only those with at least one edge) and the geometric / power-law fits
-pmf_csv <- out_path("edge_length_pmf.csv")
-write.csv(edge_length_pmf, pmf_csv, row.names = FALSE)
-geo_csv <- out_path("edge_length_fits.csv")
-write.csv(geo_fits, geo_csv, row.names = FALSE)
-cat("saved", pmf_csv, "and", geo_csv, "\n")
+  results <- vector("list", length(model_dirs))
+  for (i in seq_along(model_dirs)) {
+    results[[i]] <- analyze_model(model_dirs[i], experts[i])
+    gc(verbose = FALSE)
+  }
+  distributions <- do.call(rbind, lapply(results, `[[`, "distr"))
+  edge_lengths <- do.call(rbind, lapply(results, `[[`, "elen"))
+  edge_length_pmf <- do.call(rbind, lapply(results, `[[`, "elen_pmf"))
+  geo_fits <- do.call(rbind, lapply(results, `[[`, "geo_fits"))
+  results <- do.call(rbind, lapply(results, `[[`, "stats"))
+  results$alpha <- ALPHA
+  results$context_limit <- CONTEXT_LIMIT
+  results$directed <- DIRECTED
+  results$reverse_pruning <- REVERSE
 
-# file name suffix per variant: "" for the whole graph, "_no_token0" otherwise
+  # one row per (model, variant)
+  write.csv(results, csv_path, row.names = FALSE)
+  cat("saved", csv_path, "\n")
+
+  # one row per (model, variant, distance)
+  distr_csv <- out_path("distance_distributions.csv")
+  write.csv(distributions, distr_csv, row.names = FALSE)
+  cat("saved", distr_csv, "\n")
+
+  # one row per (model, variant, length bin); bin_hi is inclusive
+  elen_csv <- out_path("edge_length_distributions.csv")
+  write.csv(edge_lengths, elen_csv, row.names = FALSE)
+  cat("saved", elen_csv, "\n")
+
+  # exact lengths (only those with at least one edge) and the geometric / power-law fits
+  pmf_csv <- out_path("edge_length_pmf.csv")
+  write.csv(edge_length_pmf, pmf_csv, row.names = FALSE)
+  geo_csv <- out_path("edge_length_fits.csv")
+  write.csv(geo_fits, geo_csv, row.names = FALSE)
+  cat("saved", pmf_csv, "and", geo_csv, "\n")
+} else {
+  # summary plots only: sigma recomputed, so older CSVs without it work too
+  if (!file.exists(csv_path)) stop("ANALYZE_GRAPHS = FALSE but no ", csv_path)
+  results <- add_small_world(read.csv(csv_path))
+  write.csv(results, csv_path, row.names = FALSE)
+  cat("read", csv_path, "(small-world columns updated)\n")
+}
+
+# file name suffix per variant: "" for the whole graph, "_<variant>" otherwise
 variant_suffix <- function(variant) if (variant == "all") "" else paste0("_", variant)
 
 # metrics compared across models: column in prunings_disparity.csv, axis label,
-# file name stem and the symbol used in the fit formula
+# file name stem of the vs-experts plot (prunings_<file>.png) and the symbol used
+# in the fit formula; the list name is the stem of the perplexity plot (ppl_vs_<name>.png)
 METRICS <- list(
-  distance = list(col = "mean_distance", label = "mean shortest-path distance", symbol = "d"),
-  clustering = list(col = "mean_clustering", label = "mean local clustering coefficient", symbol = "C")
+  distance = list(col = "mean_distance", label = "mean shortest-path distance",
+                  file = "mean_distance", symbol = "d"),
+  clustering = list(col = "mean_clustering", label = "mean local clustering coefficient",
+                    file = "mean_clustering", symbol = "C"),
+  small_world = list(col = "small_world_sigma", label = "small-world coefficient sigma",
+                     file = "small_world_sigma", symbol = "σ")
 )
 
 # metric vs experts kept, one plot per variant
 plot_metric_vs_experts <- function(results, metric, variant) {
   m <- METRICS[[metric]]
   res <- results[results$variant == variant, ]
-  png_path <- out_path(sprintf("prunings_mean_%s%s.png", metric, variant_suffix(variant)))
+  png_path <- out_path(sprintf("prunings_%s%s.png", m$file, variant_suffix(variant)))
   png(png_path, width = 1600, height = 1100, res = 200)
   plot(
     res$experts_kept, res[[m$col]],
     type = "b", pch = 19, xaxt = "n", las = 1,
-    xlab = "experts kept (of 128)", ylab = m$label,
-    main = sprintf("%s disparity backbone (alpha = %g), first %d tokens, %s", MODE_LABEL, ALPHA, CONTEXT_LIMIT, VARIANTS[[variant]])
+    xlab = sprintf("experts kept (of %d; %s)", N_EXPERTS, ORDER_LABEL), ylab = m$label,
+    main = sprintf("%s disparity backbone (alpha = %g)\n%s, %s", MODE_LABEL, ALPHA,
+                   tokens_label(results$n_nodes[results$variant == "all"]), VARIANTS[[variant]])
   )
   axis(1, at = res$experts_kept)
   grid()
@@ -480,6 +636,7 @@ plot_ppl_vs_metric <- function(stats_csv, ppl_csv, out_dir, metric, variant = "a
   m <- METRICS[[metric]]
   stats <- read.csv(stats_csv)
   if (!"variant" %in% names(stats)) stats$variant <- "all" # CSVs from before the variants
+  if (!m$col %in% names(stats)) stats <- add_small_world(stats) # CSVs from before sigma
   stats <- stats[stats$variant == variant, ]
   stopifnot(nrow(stats) > 0, m$col %in% names(stats))
   ppl <- read.csv(ppl_csv)
@@ -530,7 +687,8 @@ plot_ppl_vs_metric <- function(stats_csv, ppl_csv, out_dir, metric, variant = "a
     both$x, both$perplexity,
     log = "xy", pch = 19,
     xlab = sprintf("%s (log)", m$label), ylab = "C4 perplexity (log)",
-    main = sprintf("Perplexity vs backbone %s\n(%s, alpha = %g, %s)", m$label, MODE_LABEL, ALPHA, VARIANTS[[variant]])
+    main = sprintf("Perplexity vs backbone %s\n(%s, alpha = %g, %s%s)", m$label, MODE_LABEL, ALPHA, VARIANTS[[variant]],
+                   if (REVERSE) ", reverse pruning" else "")
   )
   xs <- exp(seq(log(min(both$x)), log(max(both$x)), length.out = 200))
   lines(xs, exp(predict(fit, newdata = data.frame(x = xs))), col = "firebrick", lwd = 2)
@@ -548,8 +706,12 @@ plot_ppl_vs_metric <- function(stats_csv, ppl_csv, out_dir, metric, variant = "a
   cat("saved", png_path, "\n")
 }
 
-for (metric in names(METRICS)) {
-  for (variant in names(VARIANTS)) {
-    plot_ppl_vs_metric(csv_path, PPL_CSV, OUT_DIR, metric, variant)
+if (file.exists(PPL_CSV)) {
+  for (metric in names(METRICS)) {
+    for (variant in names(VARIANTS)) {
+      plot_ppl_vs_metric(csv_path, PPL_CSV, OUT_DIR, metric, variant)
+    }
   }
+} else {
+  warning("no perplexity CSV at ", PPL_CSV, ": skipping perplexity plots")
 }

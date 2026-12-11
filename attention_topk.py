@@ -21,8 +21,8 @@ prepends <bos>, which becomes token 0.
 
 Expert pruning (--experts-to-prune k, Qwen3-MoE and ERNIE 4.5; shared experts are never pruned): the unpruned model is run on a C4 calibration subsample and router statistics
 are collected per MoE layer (--importance: mean router probability by default). In every MoE layer the k least
-important experts are excluded from routing. The importance is cached locally (--importance-file) and reused, so runs
-with different k share one ranking and the pruned sets are nested.
+important experts are excluded from routing (--reverse-pruning: the k most important instead). The importance is
+cached locally (--importance-file) and reused, so runs with different k share one ranking and the pruned sets are nested.
 
 Attention probabilities are computed by a custom causal attention backend, chunked over query rows so
 that memory stays bounded for long inputs; the rest of the model runs as usual (FP8 linear layers, bf16 elsewhere).
@@ -143,8 +143,8 @@ def _moe_routers(model) -> Dict[int, Any]:
 
 def add_pruning_hooks(model, ranking: Dict[int, List[int]], k: int) -> Tuple[list, Dict[int, List[int]]]:
     """
-    Prunes the k least important routed experts of every MoE layer (shared experts are never pruned). ranking:
-    {layer index: expert indices, least important first}. With a fixed ranking the pruned sets are nested:
+    Prunes the first k routed experts of the ranking in every MoE layer (shared experts are never pruned). ranking:
+    {layer index: expert indices in pruning order}, see rank_experts. With a fixed ranking the pruned sets are nested:
     pruned(k) ⊂ pruned(k + 1). Returns hook handles and {layer index: pruned expert indices}.
     """
     hook_cls = _moe_family(model)[2]
@@ -261,9 +261,12 @@ def compute_expert_importance(model, tokenizer, calib: Dict[str, Any]) -> Dict[s
     return {m: {i: per_layer[i][m] for i in per_layer} for m in IMPORTANCE_METRICS}
 
 
-def rank_experts(scores: Dict[int, List[float]]) -> Dict[int, List[int]]:
-    """{layer: expert indices sorted by score ascending (least important first), ties broken by index}."""
-    return {i: sorted(range(len(s)), key=lambda e: (s[e], e)) for i, s in scores.items()}
+def rank_experts(scores: Dict[int, List[float]], reverse: bool = False) -> Dict[int, List[int]]:
+    """
+    {layer: expert indices in pruning order}: by score ascending (least important first), ties broken by index;
+    reverse=True gives the exact reverse (most important first).
+    """
+    return {i: sorted(range(len(s)), key=lambda e: (s[e], e), reverse=reverse) for i, s in scores.items()}
 
 
 
@@ -512,6 +515,7 @@ def run_remote(
     calib: Dict[str, Any],
     importance_metric: str,
     importance: Optional[Dict[str, Dict[int, List[float]]]],
+    reverse_pruning: bool = False,
 ) -> Dict[str, Any]:
     """importance: precomputed {metric: {layer: scores}} for this calibration config, or None to compute it."""
     import datasets
@@ -526,7 +530,7 @@ def run_remote(
     if k_to_prune > 0:
         if importance is None:
             importance = computed_importance = compute_expert_importance(model, tokenizer, calib)
-        ranking = rank_experts(importance[importance_metric])
+        ranking = rank_experts(importance[importance_metric], reverse=reverse_pruning)
         pruning_handles, pruned_experts = add_pruning_hooks(model, ranking, k_to_prune)
     text_cfg = _text_config(model)
     n_layers = text_cfg.num_hidden_layers
@@ -580,7 +584,9 @@ def run_remote(
         "selection": "top-K previous tokens ∪ top-P nucleus under norm_scores",
         "experts_to_prune": k_to_prune,
         "pruning": None if k_to_prune == 0 else {
-            "method": "per layer, k least important experts by router statistics on a calibration set",
+            "method": "per layer, k {} important experts by router statistics on a calibration set".format(
+                "most" if reverse_pruning else "least"),
+            "reverse": reverse_pruning,
             "importance_metric": importance_metric,
             "importance_metric_description": IMPORTANCE_METRICS[importance_metric],
             "calibration": calib,
@@ -649,7 +655,8 @@ def main(args: Namespace):
     with app.run():
         res = run_remote.remote(
             path.read_text(), args.repo, args.model, args.top_k, args.top_p, parse_layers(args.layers),
-            args.max_tokens, args.mem_budget_gb, args.experts_to_prune, calib, args.importance, importance
+            args.max_tokens, args.mem_budget_gb, args.experts_to_prune, calib, args.importance, importance,
+            args.reverse_pruning,
         )
     if res["importance"] is not None:
         # reused by later runs, so every pruning level uses the same ranking
@@ -668,6 +675,8 @@ if __name__ == "__main__":
                                                             "ERNIE 4.5 (e.g. baidu/ERNIE-4.5-21B-A3B-PT)")
     parser.add_argument("--experts-to-prune", type=int, default=0,
                         help="how many of the least important experts to turn off in every MoE layer")
+    parser.add_argument("--reverse-pruning", action="store_true",
+                        help="turn off the most important experts instead (same importance ranking, reversed)")
     parser.add_argument("--importance", default="prob", choices=sorted(IMPORTANCE_METRICS),
                         help="expert importance score: " + "; ".join(f"{k}: {v}" for k, v in IMPORTANCE_METRICS.items()))
     parser.add_argument("--importance-file", default="expert_importance.json",

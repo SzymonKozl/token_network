@@ -2,7 +2,8 @@
 Perplexity of Qwen3-30B-A3B (or ERNIE 4.5 via --model) with importance-pruned experts on held-out C4.
 
 Pruning is the same as in attention_topk.py: in every MoE layer the k least important experts (by router statistics on
-the C4 calibration set, cached in --importance-file) are excluded from routing. Evaluation chunks come from the same
+the C4 calibration set, cached in --importance-file) are excluded from routing; with --reverse-pruning the k most
+important ones. Evaluation chunks come from the same
 shuffled C4 stream, starting after the calibration documents, so the two sets are disjoint.
 
 All pruning levels are evaluated in one Modal call (the model is loaded once); results are saved to a local CSV:
@@ -61,6 +62,7 @@ def run_remote(
     importance_metric: str,
     importance: Optional[Dict[str, Dict[int, List[float]]]],
     wandb_cfg: Optional[Dict[str, Any]],
+    reverse_pruning: bool = False,
 ) -> Dict[str, Any]:
     """wandb_cfg: {project, entity, name, config} for wandb.init, or None to disable logging."""
     run = None
@@ -72,7 +74,7 @@ def run_remote(
         run.define_metric("eval/*", step_metric="experts_kept")
     try:
         res = _evaluate(model_name, experts_kept, n_samples, seq_len, batch_size, calib, importance_metric,
-                        importance, run)
+                        importance, run, reverse_pruning)
         if run is not None:
             import wandb
 
@@ -90,14 +92,15 @@ def run_remote(
             run.finish()
 
 
-def _evaluate(model_name, experts_kept, n_samples, seq_len, batch_size, calib, importance_metric, importance, run):
+def _evaluate(model_name, experts_kept, n_samples, seq_len, batch_size, calib, importance_metric, importance, run,
+              reverse_pruning=False):
     model, tokenizer = at._load_model(model_name, "sdpa")
     num_experts = model.config.num_experts
 
     computed_importance = None
     if importance is None and any(k < num_experts for k in experts_kept):
         importance = computed_importance = at.compute_expert_importance(model, tokenizer, calib)
-    ranking = at.rank_experts(importance[importance_metric]) if importance is not None else None
+    ranking = at.rank_experts(importance[importance_metric], reverse=reverse_pruning) if importance is not None else None
 
     t0 = time.time()
     chunks = at._eval_chunks(tokenizer, calib, n_samples, seq_len)
@@ -154,7 +157,8 @@ def main(args: Namespace):
     wandb_cfg = None if args.no_wandb else {
         "project": args.wandb_project,
         "entity": args.wandb_entity,
-        "name": args.wandb_name or f"ppl-{args.importance}-n{args.n_samples}x{args.seq_len}",
+        "name": args.wandb_name or "ppl-{}{}-n{}x{}".format(
+            args.importance, "-rev" if args.reverse_pruning else "", args.n_samples, args.seq_len),
         "job_type": "perplexity",
         "config": {
             "model": args.model,
@@ -163,6 +167,7 @@ def main(args: Namespace):
             "seq_len": args.seq_len,
             "batch_size": args.batch_size,
             "importance_metric": args.importance,
+            "reverse_pruning": args.reverse_pruning,
             "importance_from_cache": importance is not None,
             "calibration": calib,
             "eval_data": "held-out C4: same shuffled stream as calibration, after the calibration documents",
@@ -172,7 +177,7 @@ def main(args: Namespace):
     with app.run():
         res = run_remote.remote(
             args.model, experts_kept, args.n_samples, args.seq_len, args.batch_size, calib, args.importance, importance,
-            wandb_cfg,
+            wandb_cfg, args.reverse_pruning,
         )
     if "wandb_url" in res:
         print(f"wandb run: {res['wandb_url']}")
@@ -180,11 +185,12 @@ def main(args: Namespace):
         importance_path.write_text(json.dumps({"calibration": calib, "importance": res["importance"]}, indent=2))
         print(f"saved expert importance to {importance_path}")
 
-    out = Path(args.out)
+    suffix = "_rev" if args.reverse_pruning else ""
+    out = Path(args.out or f"data_analysis/results/{_model_dir(args.model)}{suffix}/perplexity_c4.csv")
     out.parent.mkdir(parents=True, exist_ok=True)
     rows = sorted(res["rows"], key=lambda r: r["experts_kept"])
     for r in rows:
-        r.update(importance_metric=args.importance, calib_seed=args.seed)
+        r.update(importance_metric=args.importance, reverse_pruning=args.reverse_pruning, calib_seed=args.seed)
     with out.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -192,6 +198,15 @@ def main(args: Namespace):
     for r in rows:
         print(f"{r['experts_kept']:>4} experts: ppl {r['perplexity']:.3f}")
     print(f"saved {out}")
+
+
+def _model_dir(model_name: str) -> str:
+    """Per-model subdirectory of data/ and data_analysis/results/, e.g. Qwen/Qwen3-30B-A3B-FP8 -> qwen."""
+    name = model_name.lower()
+    for short in ("qwen", "ernie", "gemma"):
+        if short in name:
+            return short
+    return name.split("/")[-1]
 
 
 if __name__ == "__main__":
@@ -202,7 +217,11 @@ if __name__ == "__main__":
     parser.add_argument("--n-samples", type=int, default=256, help="number of held-out C4 sequences")
     parser.add_argument("--seq-len", type=int, default=2048, help="tokens per evaluation sequence")
     parser.add_argument("--batch-size", type=int, default=4, help="sequences per forward pass")
-    parser.add_argument("--out", default="data_analysis/results/perplexity_c4.csv", help="output CSV")
+    parser.add_argument("--out", default=None,
+                        help="output CSV (default: data_analysis/results/{qwen|ernie|...}/perplexity_c4.csv, "
+                             "results/{model}_rev/ with --reverse-pruning)")
+    parser.add_argument("--reverse-pruning", action="store_true",
+                        help="prune the most important experts instead (same importance ranking, reversed)")
     # must match the attention runs, so the same expert ranking is used
     parser.add_argument("--importance", default="prob", choices=sorted(at.IMPORTANCE_METRICS),
                         help="expert importance score")

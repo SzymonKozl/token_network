@@ -1,0 +1,2 @@
+"metric","variant","intercept","slope","r_squared","n","alpha","directed"
+"small_world_sigma","no_token0_6_71",-5.77125861202174,1.59865386300263,0.00833958904929199,8,0.01,TRUE

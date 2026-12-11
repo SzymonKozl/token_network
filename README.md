@@ -32,12 +32,25 @@ uv run attention_topk.py --repo user/my-dataset --file a.txt --top-k 5 --top-p 0
 #### Expert pruning
 We use expert pruning to provide dynamics needed for comparing different perplexity values. The other choice would be to use actual checkpoints from training process, but due to scarcity of datasets suiting us and high cost of producing checkpoint ourselves, we use pruning. Pruning is done by establishing the experts importance by sorting them by router scores gathered on C4 dataset and removing last k experts. The procedure was designed to reduce the chance that usefull expert will be removed in less aggresive pruning run while stay in more aggresive one, which could impact desired perplexity fall. For comparable prunings, i recommend using the same C4 sample / aggregated router scores.
 
+`--reverse-pruning` (in `attention_topk.py` and `perplexity.py`) prunes in the opposite order: the k most important
+experts are removed first. It uses the same cached importance, only the ranking is reversed.
+
+#### Scripts for all pruning levels
+`scripts/get_attention.sh`, `scripts/perplexity.sh` and `scripts/download.sh` run the attention datasets, the
+perplexities and the downloads for every pruning level of a model. The unpruned run is reused, so it is not
+part of the levels. Settings are in `scripts/config.sh`, selected with env variables:
+```bash
+MODEL=ernie REVERSE=1 scripts/get_attention.sh   # MODEL=qwen|ernie, REVERSE=0|1; DRY_RUN=1 prints the commands
+MODEL=ernie REVERSE=1 scripts/perplexity.sh      # EXTRA_KEPT=64 also evaluates the unpruned model
+MODEL=ernie REVERSE=1 scripts/download.sh        # to data/{model}/rj_c4probrev_{kept} (reverse) or the forward dirs
+```
+
 #### Perplexity of pruned models
 ```bash
 uv run perplexity.py --experts-kept 16,32,48,64,80,96,112,128 --n-samples 256
 ```
 Held-out C4 (same shuffled stream as calibration, starting after the calibration documents), same expert ranking as
-the attention runs. Results go to `data_analysis/results/perplexity_c4.csv`.
+the attention runs. Results go to `data_analysis/results/{qwen|ernie}/perplexity_c4.csv` (`{qwen|ernie}_rev/` with `--reverse-pruning`).
 ### Output dataset format
 - config `tokens`, one row: `text, input_ids, tokens, offsets` (char offsets into
   `text`)
@@ -60,7 +73,7 @@ A: Ask chat gpt, provide him above link
 ### data_analysis/compare_prunings.r
 requires hf datasets downloaded under `data/{ernie|qwen}`. Download command (for single graph):
 ```bash
-hf download --repo-type dataset --local-dir data/{model}/rj_{experts_pruned} SzymonKozl/{dataset_path}
+hf download --repo-type dataset --local-dir data/{model}/rj_{experts_kept} SzymonKozl/{dataset_path}
 ```
 
 It requires also perplexities:
@@ -75,3 +88,7 @@ It generates:
   * distribution of shortest distances
 Each in variant with or without attention sink removed.
 Whether we treat graph as directed or undirected can be controlled with `DIRECTED` variable inside script.
+The model (`MODEL`: `qwen` or `ernie`, see `MODELS` for expert counts and run dirs) and the removed attention
+sink positions (`sink_tokens` in `MODELS`, 0-based; specific to the input text) are also set at the top of the script. Outputs go to
+`data_analysis/results/{model}/`. `REVERSE <- TRUE` analyzes the reverse-pruned runs (`data/{model}/rj_c4probrev_*`,
+plus the shared unpruned run) and saves to `data_analysis/results/{model}_rev/`.
