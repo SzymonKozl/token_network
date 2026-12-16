@@ -2,7 +2,8 @@
 # C4 perplexity at every pruning level (see config.sh), all in one Modal call so the model is loaded once.
 # Writes data_analysis/results/$MODEL/perplexity_c4.csv (results/${MODEL}_rev/ with REVERSE=1), where
 # compare_prunings.r reads it.
-# The unpruned model is not evaluated; to include it in the CSV pass EXTRA_KEPT=128 (Qwen) or EXTRA_KEPT=64 (Ernie).
+# The unpruned model is not evaluated; to include it in the CSV pass EXTRA_KEPT=128 (Qwen) or EXTRA_KEPT=64
+# (Ernie, DeepSeek).
 #
 # Usage: MODEL=ernie REVERSE=1 scripts/perplexity.sh [extra perplexity.py args, e.g. --no-wandb]
 set -euo pipefail

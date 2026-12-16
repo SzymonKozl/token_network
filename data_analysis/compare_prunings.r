@@ -51,6 +51,16 @@ MODELS <- list(
     # "R", "\n", " ": together ~30-40% of attention mass; 6 is the top-attended
     # token of nearly every token, 71 takes over at 8 experts
     sink_tokens = c(0L, 6L, 71L)
+  ),
+  deepseek = list(
+    n_experts = 64L,
+    pruned = "^rj_c4prob_[0-9]+$",
+    unpruned = "rj_64",
+    context_limit = 32768, # DeepSeek-V2-Lite native context
+    # not yet measured on this model: rerun the sink search (most attention
+    # mass received / top-attended predecessor of most tokens) on the first
+    # runs and put the positions here; 0 is the sink in every model so far
+    sink_tokens = c(0L)
   )
 )
 REVERSE_PRUNED <- "^rj_c4probrev_[0-9]+$"

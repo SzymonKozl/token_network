@@ -1,7 +1,8 @@
 """
 For every token of the input text file, find the most important previous tokens it attends to in Qwen3-30B-A3B
 (official FP8 checkpoint by default: block-wise FP8 weights in the linear layers, attention itself in fp32 here) or in
-Gemma 4 (e.g. --model google/gemma-4-26B-A4B, bf16) or ERNIE 4.5 (e.g. --model baidu/ERNIE-4.5-21B-A3B-PT, bf16).
+Gemma 4 (e.g. --model google/gemma-4-26B-A4B, bf16), ERNIE 4.5 (e.g. --model baidu/ERNIE-4.5-21B-A3B-PT, bf16) or
+DeepSeek-V2-Lite (e.g. --model deepseek-ai/DeepSeek-V2-Lite, bf16).
 
     score[i, j] = mean over selected layers ( mean over all heads ( softmax-prob[layer, head, i, j] ) ),  j < i
     norm_score[i, j] = score[i, j] / sum over j' < i of score[i, j']   (row renormalized over previous tokens)
@@ -19,10 +20,20 @@ layers contain both kinds, two more configs with the same columns are saved: att
 attention_global (global layers only); `attention` still averages over all selected layers. Gemma's tokenizer
 prepends <bos>, which becomes token 0.
 
-Expert pruning (--experts-to-prune k, Qwen3-MoE and ERNIE 4.5; shared experts are never pruned): the unpruned model is run on a C4 calibration subsample and router statistics
-are collected per MoE layer (--importance: mean router probability by default). In every MoE layer the k least
-important experts are excluded from routing (--reverse-pruning: the k most important instead). The importance is
-cached locally (--importance-file) and reused, so runs with different k share one ranking and the pruned sets are nested.
+DeepSeek-V2-Lite's router, unlike Qwen3's and ERNIE's, does not renormalize the gate weights over the selected
+experts, so pruning there removes the experts from the top-k candidates only: the surviving experts keep the gate
+weight they had in the unpruned model and the MoE layer's output shrinks with the pruning level.
+
+DeepSeek-V2-Lite uses multi-head latent attention (MLA): the keys and values of all 16 heads are read from one
+compressed latent, and the key head dim (192 = 128 no-RoPE + 64 RoPE) differs from the value head dim (128). The
+per-head attention probabilities are ordinary softmax probabilities over previous tokens, so they are averaged exactly
+as for the other models; only the probe has to keep the two head dims apart. Every layer is full causal attention.
+
+Expert pruning (--experts-to-prune k, Qwen3-MoE, ERNIE 4.5 and DeepSeek-V2; shared experts are never pruned): the
+unpruned model is run on a C4 calibration subsample and router statistics are collected per MoE layer (--importance:
+mean router probability by default). In every MoE layer the k least important experts are excluded from routing
+(--reverse-pruning: the k most important instead). The importance is cached locally (--importance-file) and reused, so
+runs with different k share one ranking and the pruned sets are nested.
 
 Attention probabilities are computed by a custom causal attention backend, chunked over query rows so
 that memory stays bounded for long inputs; the rest of the model runs as usual (FP8 linear layers, bf16 elsewhere).
@@ -42,12 +53,14 @@ from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoePreTrainedM
 from transformers.models.ernie4_5_moe.modeling_ernie4_5_moe import (
     Ernie4_5_MoePreTrainedModel, Ernie4_5_MoeSparseMoeBlock,
 )
+from transformers.models.deepseek_v2.modeling_deepseek_v2 import DeepseekV2Moe, DeepseekV2PreTrainedModel
 import modal
 
 
 MODEL_NAME = "Qwen/Qwen3-30B-A3B-FP8"
-# native context where config.max_position_embeddings is larger (Qwen3: 32k native, config allows 40,960)
-NATIVE_CONTEXT = {"qwen3_moe": 32768}
+# native context where config.max_position_embeddings is larger (Qwen3: 32k native, config allows 40,960;
+# DeepSeek-V2-Lite: 32k native, config allows 163,840 through YaRN)
+NATIVE_CONTEXT = {"qwen3_moe": 32768, "deepseek_v2": 32768}
 ATTN_IMPL = "attn_probe"
 HF_CACHE_VOL_NAME = "hf-cache"
 HF_CACHE_VOL_PATH = "/hf_cache"
@@ -119,11 +132,51 @@ class TemporaryPruningHookErnie45Moe:
         return router_logits, routing_weights.to(hidden_states.dtype), selected_experts
 
 
-# MoE families with expert pruning: (pretrained model class, sparse MoE block class, router hook class). Both routers
+class TemporaryPruningHookDeepseekV2:
+    """
+    DeepSeek-V2 router with the given experts removed. The router scores the experts with the softmax of its logits,
+    selects the top-k of them (within the top groups when topk_method is "group_limited_greedy") and weights them by
+    those same probabilities, scaled by routed_scaling_factor.
+
+    Removing an expert here means dropping its candidacy only: the softmax still runs over all experts, so a surviving
+    expert keeps the exact gate weight it had in the unpruned model, and the MoE layer's output shrinks as the experts
+    that used to carry the mass disappear. Unlike Qwen3 and ERNIE, DeepSeek-V2 does not renormalize the weights over
+    the selected top-k (norm_topk_prob is not applied by the router), so the alternative - masking the logit to -inf
+    and letting the softmax renormalize over the kept experts - would instead inflate the surviving weights with the
+    pruning level. Shared experts are a separate module and are not affected.
+    """
+
+    def __init__(self, indices_to_prune: List[int]):
+        self.indices_to_prune = indices_to_prune
+
+    def __call__(self, module, inp, out):
+        # adapted from DeepseekV2TopkRouter.forward (transformers 5.19), reusing the fp32 logits it just computed
+        router_logits = out[0]  # (seq_len, num_experts), left as the unpruned router computed them
+        scores = router_logits.softmax(dim=-1, dtype=torch.float32)
+        # candidates: the kept experts, ranked by their (unchanged) probability; -1 is below every probability, so a
+        # pruned expert is never selected and never sets the score of its group
+        candidates = scores.clone()
+        candidates[:, self.indices_to_prune] = -1.0
+        if module.topk_method == "group_limited_greedy":
+            group_size = module.num_experts // module.num_group
+            group_scores = candidates.view(-1, module.num_group, group_size).max(dim=-1).values
+            group_idx = torch.topk(group_scores, k=module.topk_group, dim=-1, sorted=False)[1]
+            group_mask = torch.zeros_like(group_scores)
+            group_mask.scatter_(1, group_idx, 1)
+            score_mask = group_mask.unsqueeze(-1).expand(-1, module.num_group, group_size).reshape(
+                -1, module.num_experts)
+            candidates = candidates.masked_fill(~score_mask.bool(), -1.0)
+        topk_indices = torch.topk(candidates, k=module.top_k, dim=-1, sorted=False)[1]
+        topk_weights = scores.gather(1, topk_indices) * module.routed_scaling_factor
+        return router_logits, topk_weights, topk_indices
+
+
+# MoE families with expert pruning: (pretrained model class, sparse MoE block class, router hook class). All routers
 # return (router_logits, routing weights, selected experts), which ExpertUsageHook relies on.
 PRUNABLE_MOE = [
     (Qwen3MoePreTrainedModel, Qwen3MoeSparseMoeBlock, TemporaryPruningHookQwen3Moe),
     (Ernie4_5_MoePreTrainedModel, Ernie4_5_MoeSparseMoeBlock, TemporaryPruningHookErnie45Moe),
+    (DeepseekV2PreTrainedModel, DeepseekV2Moe, TemporaryPruningHookDeepseekV2),
 ]
 
 
@@ -136,7 +189,8 @@ def _moe_family(model):
 
 
 def _moe_routers(model) -> Dict[int, Any]:
-    """{layer index: router module} of the routed-expert MoE layers (ERNIE layer 0 is dense and has none)."""
+    """{layer index: router module} of the routed-expert MoE layers (layer 0 of ERNIE and of DeepSeek-V2-Lite is
+    dense and has none)."""
     block_cls = _moe_family(model)[1]
     return {i: layer.mlp.gate for i, layer in enumerate(model.model.layers) if isinstance(layer.mlp, block_cls)}
 
@@ -173,7 +227,7 @@ IMPORTANCE_METRICS = {
 
 
 class ExpertUsageHook:
-    """Forward hook on a Qwen3 / ERNIE 4.5 MoE router; accumulates per-expert statistics (fp64)."""
+    """Forward hook on a Qwen3 / ERNIE 4.5 / DeepSeek-V2 MoE router; accumulates per-expert statistics (fp64)."""
 
     def __init__(self, num_experts: int):
         self.num_experts = num_experts
@@ -317,12 +371,14 @@ def probe_attention_forward(module, query, key, value, attention_mask, scaling=N
     `attention_mask` (single unpadded sequence, no KV cache) and builds the mask itself: causal, plus the sliding
     window when the layer has one (query i sees keys i - W < j <= i, as in transformers' sliding window mask).
 
-    query: [1, H, T, D]; key, value: [1, Hkv, T, D]. Returns (attn_output [1, T, H, D], None).
+    query, key: [1, H, T, D] / [1, Hkv, T, D]; value: [1, Hkv, T, Dv], where Dv may differ from D (multi-head latent
+    attention, DeepSeek-V2). Returns (attn_output [1, T, H, Dv], None).
     """
     import torch
 
     rec = RECORDER
     bsz, n_heads, _, head_dim = query.shape
+    v_head_dim = value.shape[-1]
     seq_len = key.shape[2]
     assert bsz == 1, "probe attention supports a single sequence"
     assert query.shape[2] == seq_len, "probe attention expects a full forward pass without KV cache"
@@ -343,10 +399,10 @@ def probe_attention_forward(module, query, key, value, attention_mask, scaling=N
         rec.seen[group].add(module.layer_idx)
 
     # head h uses kv head h // groups (same as HF repeat_kv)
-    q = query[0].float().view(n_kv, groups, seq_len, head_dim)
+    q = query[0].float().reshape(n_kv, groups, seq_len, head_dim)
     k = key[0].float().unsqueeze(1)    # [Hkv, 1, T, D]
-    v = value[0].float().unsqueeze(1)  # [Hkv, 1, T, D]
-    out = torch.empty(n_kv, groups, seq_len, head_dim, dtype=torch.float32, device=dev)
+    v = value[0].float().unsqueeze(1)  # [Hkv, 1, T, Dv]
+    out = torch.empty(n_kv, groups, seq_len, v_head_dim, dtype=torch.float32, device=dev)
 
     # we do chunking since calculating everything at once may be infeasible; ~3 live fp32 [H, chunk, keys] tensors
     budget = rec.mem_budget_bytes if rec is not None else 4 * 2**30
@@ -380,7 +436,7 @@ def probe_attention_forward(module, query, key, value, attention_mask, scaling=N
                 rec.acc[group][start:end] += head_mean.gather(1, (j - lo).clamp(min=0)) * (j >= 0)
         del probs
 
-    attn_output = out.view(1, n_heads, seq_len, head_dim).transpose(1, 2).contiguous().to(query.dtype)
+    attn_output = out.view(1, n_heads, seq_len, v_head_dim).transpose(1, 2).contiguous().to(query.dtype)
     return attn_output, None
 
 
@@ -493,8 +549,8 @@ def _record_attention(model, input_ids: List[int], layers: List[int], mem_budget
     return rec
 
 
-# Qwen3-30B-A3B FP8 weights are ~31 GB (bf16: ~61 GB), Gemma 4 26B-A4B bf16 ~52 GB; the rest of the 80 GB H100
-# goes to the [T, T] attention accumulator
+# Qwen3-30B-A3B FP8 weights are ~31 GB (bf16: ~61 GB), Gemma 4 26B-A4B bf16 ~52 GB, ERNIE 4.5 21B-A3B bf16 ~41 GB,
+# DeepSeek-V2-Lite bf16 ~31 GB; the rest of the 80 GB H100 goes to the [T, T] attention accumulator
 @app.function(
     gpu="H100",
     timeout=3600,
@@ -578,7 +634,8 @@ def run_remote(
         # {config name: layers averaged in it}
         "configs": {name: sorted(l for g in groups for l in layer_groups[g]) for name, groups in configs.items()},
         "max_tokens": max_tokens,
-        "special_tokens": "tokenizer default: none for Qwen3, <bos> prepended (token 0, offsets [0, 0]) for Gemma",
+        "special_tokens": "tokenizer default: none for Qwen3, ERNIE 4.5 and DeepSeek-V2-Lite, "
+                          "<bos> prepended (token 0, offsets [0, 0]) for Gemma",
         "aggregation": "mean over heads, then mean over layers",
         "norm_scores": "score / sum of scores of previous tokens",
         "selection": "top-K previous tokens ∪ top-P nucleus under norm_scores",
@@ -671,8 +728,9 @@ if __name__ == "__main__":
     parser.add_argument("--file", required=True, help="path to the input text file")
     parser.add_argument("--repo", required=True, help="HF dataset repo to push to, e.g. user/name (public)")
     parser.add_argument("--model", default=MODEL_NAME, help="HF model id: Qwen3 family (bf16 original: "
-                                                            "Qwen/Qwen3-30B-A3B), Gemma 4 (e.g. google/gemma-4-26B-A4B) or "
-                                                            "ERNIE 4.5 (e.g. baidu/ERNIE-4.5-21B-A3B-PT)")
+                                                            "Qwen/Qwen3-30B-A3B), Gemma 4 (e.g. google/gemma-4-26B-A4B), "
+                                                            "ERNIE 4.5 (e.g. baidu/ERNIE-4.5-21B-A3B-PT) or "
+                                                            "DeepSeek-V2-Lite (e.g. deepseek-ai/DeepSeek-V2-Lite)")
     parser.add_argument("--experts-to-prune", type=int, default=0,
                         help="how many of the least important experts to turn off in every MoE layer")
     parser.add_argument("--reverse-pruning", action="store_true",

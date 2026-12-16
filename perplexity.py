@@ -1,5 +1,5 @@
 """
-Perplexity of Qwen3-30B-A3B (or ERNIE 4.5 via --model) with importance-pruned experts on held-out C4.
+Perplexity of Qwen3-30B-A3B (or ERNIE 4.5 / DeepSeek-V2-Lite via --model) with importance-pruned experts on held-out C4.
 
 Pruning is the same as in attention_topk.py: in every MoE layer the k least important experts (by router statistics on
 the C4 calibration set, cached in --importance-file) are excluded from routing; with --reverse-pruning the k most
@@ -203,7 +203,7 @@ def main(args: Namespace):
 def _model_dir(model_name: str) -> str:
     """Per-model subdirectory of data/ and data_analysis/results/, e.g. Qwen/Qwen3-30B-A3B-FP8 -> qwen."""
     name = model_name.lower()
-    for short in ("qwen", "ernie", "gemma"):
+    for short in ("qwen", "ernie", "gemma", "deepseek"):
         if short in name:
             return short
     return name.split("/")[-1]

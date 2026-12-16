@@ -13,6 +13,22 @@ full causal attention in every layer, grouped-query (20 query / 4 key-value head
 Weights take 41 GB; a 32,768-token document peaked at 49 GB. Its tokenizer adds no special tokens (like Qwen).
 Expert pruning works too: layers 1–27 are MoE (layer 0 is dense), each with 64 routed experts (6 per token) and 2
 shared experts that every token uses. Only routed experts are pruned (k ≤ 58); shared experts stay untouched.
+
+Also supported: DeepSeek-V2-Lite (`--model deepseek-ai/DeepSeek-V2-Lite`, MoE, 27 layers, bf16, 16B total / 2.4B
+active). Attention is full causal in every layer, but it is multi-head latent attention (MLA): the keys and values of
+all 16 heads are read from one compressed latent, and the key head dim (192 = 128 without RoPE + 64 with RoPE) differs
+from the value head dim (128), which the attention probe handles. The attention probabilities themselves are ordinary
+softmax probabilities over previous tokens, so they are averaged over heads and layers exactly as for the other
+models. Weights take 31 GB, and the [T, T] accumulator adds 4 GB at 32,768 tokens, so the run is comfortable on an
+H100. Its tokenizer adds no special tokens (like Qwen and ERNIE). Positions are RoPE with YaRN scaling: the config
+advertises 163,840 positions, but the model's native context is 32k, which is what `MAX_TOKENS` uses.
+Expert pruning works: layer 0 is dense, layers 1–26 are MoE, each with 64 routed experts (6 per token) and 2 shared
+experts. Only routed experts are pruned (k ≤ 58); shared experts stay untouched. One difference from the other two
+models: DeepSeek's router does not renormalize the gate weights over the selected experts (Qwen3 and ERNIE both do, so
+their top-k weights sum to 1 at every pruning level). Pruning here therefore removes experts from the top-k candidates
+only — a surviving expert keeps exactly the gate weight it had in the unpruned model, and the MoE layer's output
+shrinks as pruning deepens. Worth keeping in mind when comparing perplexity curves across models: part of DeepSeek's
+degradation is this lost gate mass, not only lost expert capability.
 ## Aggregation
 We average the attention scores across attention heads, then across layers, to obtain single matrix. Other aggregation methods are also worth considering in the future (for example taking max value, or just focusing on a single layer.)
 
@@ -40,7 +56,7 @@ experts are removed first. It uses the same cached importance, only the ranking 
 perplexities and the downloads for every pruning level of a model. The unpruned run is reused, so it is not
 part of the levels. Settings are in `scripts/config.sh`, selected with env variables:
 ```bash
-MODEL=ernie REVERSE=1 scripts/get_attention.sh   # MODEL=qwen|ernie, REVERSE=0|1; DRY_RUN=1 prints the commands
+MODEL=ernie REVERSE=1 scripts/get_attention.sh   # MODEL=qwen|ernie|deepseek, REVERSE=0|1; DRY_RUN=1 prints the commands
 MODEL=ernie REVERSE=1 scripts/perplexity.sh      # EXTRA_KEPT=64 also evaluates the unpruned model
 MODEL=ernie REVERSE=1 scripts/download.sh        # to data/{model}/rj_c4probrev_{kept} (reverse) or the forward dirs
 ```
@@ -50,7 +66,8 @@ MODEL=ernie REVERSE=1 scripts/download.sh        # to data/{model}/rj_c4probrev_
 uv run perplexity.py --experts-kept 16,32,48,64,80,96,112,128 --n-samples 256
 ```
 Held-out C4 (same shuffled stream as calibration, starting after the calibration documents), same expert ranking as
-the attention runs. Results go to `data_analysis/results/{qwen|ernie}/perplexity_c4.csv` (`{qwen|ernie}_rev/` with `--reverse-pruning`).
+the attention runs. Results go to `data_analysis/results/{qwen|ernie|deepseek}/perplexity_c4.csv` (`{model}_rev/` with
+`--reverse-pruning`).
 ### Output dataset format
 - config `tokens`, one row: `text, input_ids, tokens, offsets` (char offsets into
   `text`)
@@ -71,7 +88,7 @@ A: Ask chat gpt, provide him above link
 
 ## model-centered analysis
 ### data_analysis/compare_prunings.r
-requires hf datasets downloaded under `data/{ernie|qwen}`. Download command (for single graph):
+requires hf datasets downloaded under `data/{ernie|qwen|deepseek}`. Download command (for single graph):
 ```bash
 hf download --repo-type dataset --local-dir data/{model}/rj_{experts_kept} SzymonKozl/{dataset_path}
 ```
@@ -88,7 +105,7 @@ It generates:
   * distribution of shortest distances
 Each in variant with or without attention sink removed.
 Whether we treat graph as directed or undirected can be controlled with `DIRECTED` variable inside script.
-The model (`MODEL`: `qwen` or `ernie`, see `MODELS` for expert counts and run dirs) and the removed attention
+The model (`MODEL`: `qwen`, `ernie` or `deepseek`, see `MODELS` for expert counts and run dirs) and the removed attention
 sink positions (`sink_tokens` in `MODELS`, 0-based; specific to the input text) are also set at the top of the script. Outputs go to
 `data_analysis/results/{model}/`. `REVERSE <- TRUE` analyzes the reverse-pruned runs (`data/{model}/rj_c4probrev_*`,
 plus the shared unpruned run) and saves to `data_analysis/results/{model}_rev/`.

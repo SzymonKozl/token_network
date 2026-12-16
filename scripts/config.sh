@@ -1,12 +1,10 @@
 # Shared settings for get_attention.sh, perplexity.sh and download.sh; sourced, not run.
-#   MODEL=qwen|ernie    (default qwen)
+#   MODEL=qwen|ernie|deepseek   (default qwen)
 #   REVERSE=0|1         prune the most important experts first (default 0)
 #   EXPERTS_KEPT="..."  override the pruning levels (experts kept per MoE layer)
 #   DRY_RUN=1           only print the commands
 # The unpruned run is not part of the levels: it does not depend on the pruning, so it is reused.
 # Paths are relative to the repo root (the scripts cd there).
-MODEL=ernie
-REVERSE=1
 MODEL="${MODEL:-qwen}"
 REVERSE="${REVERSE:-0}"
 DRY_RUN="${DRY_RUN:-0}"
@@ -34,8 +32,19 @@ case "$MODEL" in
     DEFAULT_IMPORTANCE_FILE="expert_importance_ernie.json"
     MAX_TOKENS="${MAX_TOKENS-}" # whole text fits in the native context
     ;;
+  deepseek)
+    MODEL_ID="deepseek-ai/DeepSeek-V2-Lite"
+    TOTAL_EXPERTS=64
+    DEFAULT_LEVELS="8 16 24 32 40 48 56"
+    REPO_BASE="$HF_USER/deepseek_romeo_juliet_en"
+    FWD_LOCAL_PREFIX="rj_c4prob_"
+    DEFAULT_IMPORTANCE_FILE="expert_importance_deepseek.json"
+    # DeepSeek-V2-Lite native context (config allows 163,840 through YaRN); attention is causal, so truncating
+    # does not change the scores of the kept tokens
+    MAX_TOKENS="${MAX_TOKENS-32768}"
+    ;;
   *)
-    echo "unknown MODEL=$MODEL (expected qwen or ernie)" >&2
+    echo "unknown MODEL=$MODEL (expected qwen, ernie or deepseek)" >&2
     exit 1
     ;;
 esac
