@@ -14,7 +14,7 @@ library(jsonlite)
 # (much smaller) backbone becomes an igraph graph.
 
 # which model to analyze: a name in MODELS
-MODEL <- "qwen"
+MODEL <- "deepseek"
 # TRUE: runs pruned in reverse order (most important experts first,
 # perplexity.py / attention_topk.py --reverse-pruning), dirs rj_c4probrev_*;
 # the unpruned run is shared. Results go to results/{model}_rev.
@@ -60,7 +60,7 @@ MODELS <- list(
     # not yet measured on this model: rerun the sink search (most attention
     # mass received / top-attended predecessor of most tokens) on the first
     # runs and put the positions here; 0 is the sink in every model so far
-    sink_tokens = c(0L)
+    sink_tokens = c(0L, 4L)
   )
 )
 REVERSE_PRUNED <- "^rj_c4probrev_[0-9]+$"

@@ -1,0 +1,2 @@
+"metric","variant","intercept","slope","r_squared","n","alpha","directed"
+"mean_distance","no_token0_4",38.2761598034294,-21.9674421906593,0.686759207129591,8,0.01,TRUE

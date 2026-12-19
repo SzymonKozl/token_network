@@ -1,0 +1,2 @@
+"metric","variant","intercept","slope","r_squared","n","alpha","directed"
+"mean_clustering","no_token0_4",-3.64214834734198,-12.0807200314655,0.739019601200437,8,0.01,TRUE

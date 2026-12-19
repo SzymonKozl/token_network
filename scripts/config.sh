@@ -5,7 +5,7 @@
 #   DRY_RUN=1           only print the commands
 # The unpruned run is not part of the levels: it does not depend on the pruning, so it is reused.
 # Paths are relative to the repo root (the scripts cd there).
-MODEL="${MODEL:-qwen}"
+MODEL="${MODEL:-deepseek}"
 REVERSE="${REVERSE:-0}"
 DRY_RUN="${DRY_RUN:-0}"
 HF_USER="${HF_USER:-SzymonKozl}"
